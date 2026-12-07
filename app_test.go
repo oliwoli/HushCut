@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -181,5 +184,26 @@ func TestResolveAudioStreamAndChannel(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestStandardizeAudioToWav_MissingFile(t *testing.T) {
+	a := NewApp()
+	a.ctx = context.Background()
+	a.tmpPath = t.TempDir()
+	a.ffmpegStatus = StatusReady
+
+	missingInput := filepath.Join(t.TempDir(), "does_not_exist.mp4")
+	outputWav := filepath.Join(a.tmpPath, "out.wav")
+
+	err := a.StandardizeAudioToWav(missingInput, outputWav, &SourceChannel{StreamIndex: 1, ChannelIndex: 0})
+	if err == nil {
+		t.Fatal("expected error for missing input file, got nil")
+	}
+	if !strings.Contains(err.Error(), "missing or offline") {
+		t.Fatalf("expected error containing %q, got %v", "missing or offline", err)
+	}
+	if _, loaded := a.progressTracker.Load(outputWav); loaded {
+		t.Fatalf("expected progressTracker entry for %s to be cleaned up", outputWav)
 	}
 }

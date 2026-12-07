@@ -1422,6 +1422,23 @@ def switch_to_page(page: ResolvePage) -> None:
         print(f"Already on {page} page.")
 
 
+def resolve_media_file_path(media_pool_item: Any) -> str:
+    """Resolve the media file path, falling back to Proxy Media Path if the original is offline."""
+    if not media_pool_item:
+        return ""
+
+    file_path: str = media_pool_item.GetClipProperty("File Path") or ""
+    if file_path and os.path.isfile(file_path):
+        return file_path
+
+    proxy_path: str = media_pool_item.GetClipProperty("Proxy Media Path") or ""
+    if proxy_path and os.path.isfile(proxy_path):
+        print(f"Original media offline ({file_path}), falling back to proxy media: {proxy_path}")
+        return proxy_path
+
+    return file_path
+
+
 def get_items_by_tracktype(
     track_type: Literal["video", "audio"],
     timeline: Any,
@@ -1450,9 +1467,7 @@ def get_items_by_tracktype(
             source_start_float = left_offset or 0
             source_end_float = (left_offset + duration) if left_offset else duration
 
-            source_file_path: str = (
-                media_pool_item.GetClipProperty("File Path") if media_pool_item else ""
-            )
+            source_file_path: str = resolve_media_file_path(media_pool_item)
 
             source_fps: float = float(timeline_fps)
             if media_pool_item:

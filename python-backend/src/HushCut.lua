@@ -1553,6 +1553,37 @@ end
 -- @param timeline (bmd.Timeline) The current timeline object.
 -- @return (table) A list of timeline item tables.
 --
+local function file_exists_readable(path)
+  if not path or path == "" then
+    return false
+  end
+  local f = io.open(path, "rb")
+  if f then
+    f:close()
+    return true
+  end
+  return false
+end
+
+local function resolve_media_file_path(media_pool_item)
+  if not media_pool_item then
+    return ""
+  end
+
+  local file_path = media_pool_item:GetClipProperty("File Path") or ""
+  if file_path ~= "" and file_exists_readable(file_path) then
+    return file_path
+  end
+
+  local proxy_path = media_pool_item:GetClipProperty("Proxy Media Path") or ""
+  if proxy_path ~= "" and file_exists_readable(proxy_path) then
+    print("Original media offline (" .. file_path .. "), falling back to proxy media: " .. proxy_path)
+    return proxy_path
+  end
+
+  return file_path
+end
+
 local function get_items_by_tracktype(track_type, bmd_timeline, timeline_fps)
   if not timeline_fps and bmd_timeline then
     local tl_fps_setting = bmd_timeline:GetSetting("timelineFrameRate")
@@ -1571,7 +1602,7 @@ local function get_items_by_tracktype(track_type, bmd_timeline, timeline_fps)
     if track_items then
       for _, item_bmd in ipairs(track_items) do
         local media_pool_item = item_bmd:GetMediaPoolItem()
-        local source_file_path = (media_pool_item and (media_pool_item:GetClipProperty("File Path") or "")) or ""
+        local source_file_path = resolve_media_file_path(media_pool_item)
 
         if source_file_path ~= "" and not uuid_lookup[source_file_path] then
           table.insert(unseen_paths, source_file_path)
@@ -1607,7 +1638,7 @@ local function get_items_by_tracktype(track_type, bmd_timeline, timeline_fps)
         local source_start_float = left_offset
         local source_end_float = (left_offset ~= 0.0) and (left_offset + duration) or duration
 
-        local source_file_path = (media_pool_item and (media_pool_item:GetClipProperty("File Path") or "")) or ""
+        local source_file_path = resolve_media_file_path(media_pool_item)
         local processed_file_name = nil
         local source_uuid = (source_file_path ~= "") and uuid_lookup[source_file_path] or ""
         if source_file_path and source_file_path ~= "" then

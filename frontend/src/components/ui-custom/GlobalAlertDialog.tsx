@@ -199,7 +199,7 @@ const GlobalAlertDialog = () => {
           <AlertDialogTitle className="mb-0 gap-2">
             {alertData.title}
           </AlertDialogTitle>
-          <AlertDialogDescription className="mt-0">
+          <AlertDialogDescription className="mt-0 whitespace-pre-line max-h-[50vh] overflow-y-auto">
             {alertData.message}
           </AlertDialogDescription>
           {davinciNotConnectedMessage(alertData.message)}

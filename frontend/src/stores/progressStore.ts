@@ -52,9 +52,13 @@ EventsOn("download:progress", (e) => {
   EventsOn('conversion:done', (e: { filePath: string }) => {
     const fileName = getFileName(e.filePath);
     if (fileName) {
-      useProgressStore.setState(state => ({
-        conversionProgress: { ...state.conversionProgress, [fileName]: 100 }
-      }));
+      useProgressStore.setState(state => {
+        const { [fileName]: _err, ...restErrors } = state.conversionErrors;
+        return {
+          conversionProgress: { ...state.conversionProgress, [fileName]: 100 },
+          conversionErrors: restErrors,
+        };
+      });
       setTimeout(() => {
         useProgressStore.setState(state => {
           const { [fileName]: _, ...rest } = state.conversionProgress;

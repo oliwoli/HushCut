@@ -984,30 +984,45 @@ func (a *App) StandardizeAudioToWav(inputPath string, outputPath string, sourceC
 		// runtime.LogDebugf(a.ctx, "StandardizeAudioToWav: Cleaned up tracker for %s.", filepath.Base(outputPath))
 	}()
 
-	if err := a.waitForFfmpeg(); err != nil {
+	fail := func(err error) error {
+		a.emitEvent("conversion:error", ProgressStatus{FilePath: outputPath, Error: err.Error()})
 		tracker.Done <- err
 		return err
 	}
 
+	if err := a.waitForFfmpeg(); err != nil {
+		return fail(err)
+	}
+
 	outputFileName := filepath.Base(outputPath)
-	go func() {
-		_, err := a.GetOrGenerateWaveformWithCache(
-			outputFileName,
-			128,
-			"logarithmic",
-			-60.0,
-			0.0,
-			0,
-			math.MaxFloat64,
-		)
-		if err != nil {
-			log.Printf("Error precomputing logarithmic waveform: %v", err)
-		}
-	}()
+	precomputeWaveform := func() {
+		go func() {
+			_, err := a.GetOrGenerateWaveformWithCache(
+				outputFileName,
+				128,
+				"logarithmic",
+				-60.0,
+				0.0,
+				0,
+				math.MaxFloat64,
+			)
+			if err != nil {
+				log.Printf("Error precomputing logarithmic waveform: %v", err)
+			}
+		}()
+	}
 
 	if isValidWavFile(outputPath) {
+		precomputeWaveform()
 		tracker.Done <- nil
 		return nil
+	}
+
+	if _, statErr := os.Stat(inputPath); statErr != nil {
+		if os.IsNotExist(statErr) {
+			return fail(fmt.Errorf("source media file is missing or offline: %s", inputPath))
+		}
+		return fail(fmt.Errorf("cannot access source media file %s: %w", inputPath, statErr))
 	}
 
 	// 2. Get Duration for Progress Calculation
@@ -1031,12 +1046,16 @@ func (a *App) StandardizeAudioToWav(inputPath string, outputPath string, sourceC
 		log.Printf("  - Stream %d: %d channels", i, as.Channels)
 	}
 
+	if len(audioStreams) == 0 {
+		return fail(fmt.Errorf("no audio streams found in %s", filepath.Base(inputPath)))
+	}
+
 	args := []string{"-y", "-i", inputPath}
 
 	if sourceChannel != nil {
 		audioStreamIndex, channelInStream, err := resolveAudioStreamAndChannel(sourceChannel.ChannelIndex, audioStreams)
 		if err != nil {
-			return err
+			return fail(fmt.Errorf("%s: %w", filepath.Base(inputPath), err))
 		}
 
 		log.Printf("Extracting channel %d (stream %d, channel %d) from '%s'",
@@ -1070,18 +1089,15 @@ func (a *App) StandardizeAudioToWav(inputPath string, outputPath string, sourceC
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
-		tracker.Done <- err
-		return err
+		return fail(err)
 	}
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
-		tracker.Done <- err
-		return err
+		return fail(err)
 	}
 
 	if err := cmd.Start(); err != nil {
-		tracker.Done <- err
-		return err
+		return fail(err)
 	}
 
 	// Emit a 0% event immediately so the UI feels responsive
@@ -1138,9 +1154,7 @@ func (a *App) StandardizeAudioToWav(inputPath string, outputPath string, sourceC
 
 	if err != nil {
 		finalErr := fmt.Errorf("ffmpeg standardization failed for %s: %w. Stderr: %s", inputPath, err, stderrBuf.String())
-		a.emitEvent("conversion:error", ProgressStatus{FilePath: outputPath, Error: finalErr.Error()})
-		tracker.Done <- finalErr
-		return finalErr
+		return fail(finalErr)
 	}
 
 	// On success, signal 100% and completion
@@ -1152,6 +1166,7 @@ func (a *App) StandardizeAudioToWav(inputPath string, outputPath string, sourceC
 
 	// Update file usage timestamp
 	a.updateFileUsage(outputPath)
+	precomputeWaveform()
 	return nil
 }
 

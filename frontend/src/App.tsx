@@ -423,11 +423,21 @@ function AppContent() {
         console.log("task result: Project data updated.");
 
         if (!newData) return;
-        await Promise.all([
+        const results = await Promise.allSettled([
           ProcessProjectAudio(newData),
           MixdownCompoundClips(newData),
           MixdownLinkedAudio(newData),
         ]);
+        results.forEach((result, idx) => {
+          if (result.status === "rejected") {
+            console.error(`Audio post-processing task ${idx} failed:`, result.reason);
+          }
+        });
+        if (results[0].status === "rejected") {
+          toast.warning(
+            "Some audio files could not be processed — source media may be offline or missing."
+          );
+        }
       } else {
         console.log(
           "task result: New project data is identical to current; skipping state update for projectData."
