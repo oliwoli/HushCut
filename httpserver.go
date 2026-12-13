@@ -875,7 +875,13 @@ func (a *App) MakeFinalTimeline(projectData *ProjectDataPayload, makeNewTimeline
 	}()
 
 	startTime := time.Now()
+	finished := false
 	a.emitEvent("showFinalTimelineProgress")
+	defer func() {
+		if !finished {
+			a.emitEvent("hideFinalTimelineProgress")
+		}
+	}()
 
 	// Adopt the async task pattern
 	taskID := uuid.NewString()
@@ -884,6 +890,12 @@ func (a *App) MakeFinalTimeline(projectData *ProjectDataPayload, makeNewTimeline
 	a.pendingMu.Lock()
 	a.pendingTasks[taskID] = respCh
 	a.pendingMu.Unlock()
+
+	defer func() {
+		a.pendingMu.Lock()
+		delete(a.pendingTasks, taskID)
+		a.pendingMu.Unlock()
+	}()
 
 	// Ensure OTIO link groups ingestion has completed before finalizing timeline
 	a.currentProjectMu.RLock()
@@ -943,6 +955,7 @@ func (a *App) MakeFinalTimeline(projectData *ProjectDataPayload, makeNewTimeline
 		return &finalResponse, nil
 	}
 	elapsed := time.Since(startTime).Seconds()
+	finished = true
 	a.emitEvent("finished", map[string]interface{}{
 		"elapsed": elapsed,
 	})

@@ -2110,6 +2110,14 @@ local function _source_frames_for_tl_dur(tl_dur, source_fps, timeline_fps)
   return math.max(1, math.ceil(tl_dur * (source_fps / timeline_fps) - 1e-9))
 end
 
+local function _deliverable_tl_dur(src_dur, source_fps, timeline_fps)
+  if src_dur <= 0 then return 0 end
+  if not timeline_fps or timeline_fps <= 1e-9 or not source_fps or source_fps <= 1e-9 then
+    return math.max(1, src_dur)
+  end
+  return math.max(1, math.floor(src_dur * (timeline_fps / source_fps) + 1e-9))
+end
+
 local function _make_native_uncut_instruction(item, timeline_fps)
   local src_fps = item.source_fps or timeline_fps
   if src_fps < 1e-9 then src_fps = timeline_fps end
@@ -2120,7 +2128,10 @@ local function _make_native_uncut_instruction(item, timeline_fps)
   local src_start = _round_half_up((item.source_start_frame or 0) * src_to_tl)
   local raw_src_end = _round_half_up((item.source_end_frame or 0) * src_to_tl)
   local min_src = _source_frames_for_tl_dur(tl_dur, src_fps, timeline_fps)
-  local src_end = math.max(raw_src_end, src_start + min_src)
+  local src_end = raw_src_end
+  if (src_end - src_start) < min_src or _deliverable_tl_dur(src_end - src_start, src_fps, timeline_fps) > tl_dur then
+    src_end = src_start + min_src
+  end
   return {
     source_start_frame = src_start,
     source_end_frame = src_end,
@@ -2512,6 +2523,46 @@ local function unify_linked_items_in_project_data(input_otio_path)
           local template_fps = template_item.source_fps or project_fps
           if template_fps < EPSILON then template_fps = project_fps end
           local template_orig_src_native = (template_item.source_start_frame or 0.0) * (template_fps / timeline_fps)
+
+          local normalized_template = {}
+          for _, inst in ipairs(template_item.edit_instructions) do
+            local tl_start = _round_half_up(inst.start_frame)
+            local tl_end = _round_half_up(inst.end_frame)
+            local tl_dur = tl_end - tl_start
+            if tl_dur > 0 then
+              local src_start = _round_half_up(inst.source_start_frame)
+              local src_end = _round_half_up(inst.source_end_frame)
+              local min_src = _source_frames_for_tl_dur(tl_dur, template_fps, timeline_fps)
+              if (src_end - src_start) < min_src or
+                  _deliverable_tl_dur(src_end - src_start, template_fps, timeline_fps) > tl_dur then
+                src_end = src_start + min_src
+              end
+              table.insert(normalized_template, {
+                source_start_frame = src_start,
+                source_end_frame = src_end,
+                start_frame = tl_start,
+                end_frame = tl_end,
+                enabled = inst.enabled == nil or inst.enabled,
+              })
+            end
+          end
+          if is_keep_silence then
+            for i = 1, #normalized_template - 1 do
+              normalized_template[i].end_frame = normalized_template[i + 1].start_frame
+              local tl_dur = normalized_template[i].end_frame - normalized_template[i].start_frame
+              local min_src = _source_frames_for_tl_dur(tl_dur, template_fps, timeline_fps)
+              local cur_s = normalized_template[i].source_start_frame
+              local next_s = normalized_template[i + 1].source_start_frame
+              if (next_s - cur_s) < min_src or
+                  _deliverable_tl_dur(next_s - cur_s, template_fps, timeline_fps) > tl_dur then
+                normalized_template[i].source_end_frame = cur_s + min_src
+              else
+                normalized_template[i].source_end_frame = next_s
+              end
+            end
+          end
+          template_item.edit_instructions = normalized_template
+
           print("Info: Group " ..
             tostring(link_id) .. ": Applying template edits from item '" .. tostring(template_item.id) .. "'.")
           for _, target_item in ipairs(group_items) do
@@ -2545,12 +2596,15 @@ local function unify_linked_items_in_project_data(input_otio_path)
               if is_keep_silence then
                 for i = 1, #new_instructions - 1 do
                   new_instructions[i].end_frame = new_instructions[i + 1].start_frame
-                  new_instructions[i].source_end_frame = new_instructions[i + 1].source_start_frame
                   local tl_dur = new_instructions[i].end_frame - new_instructions[i].start_frame
                   local min_src = _source_frames_for_tl_dur(tl_dur, target_fps, timeline_fps)
-                  if (new_instructions[i].source_end_frame - new_instructions[i].source_start_frame) < min_src then
-                    local adj = new_instructions[i].source_start_frame + min_src
-                    new_instructions[i].source_end_frame = adj
+                  local cur_s = new_instructions[i].source_start_frame
+                  local next_s = new_instructions[i + 1].source_start_frame
+                  if (next_s - cur_s) < min_src or
+                      _deliverable_tl_dur(next_s - cur_s, target_fps, timeline_fps) > tl_dur then
+                    new_instructions[i].source_end_frame = cur_s + min_src
+                  else
+                    new_instructions[i].source_end_frame = next_s
                   end
                 end
               end
@@ -2614,13 +2668,15 @@ local function unify_linked_items_in_project_data(input_otio_path)
             if is_keep_silence then
               for i = 1, #new_edit_instructions - 1 do
                 new_edit_instructions[i].end_frame = new_edit_instructions[i + 1].start_frame
-                new_edit_instructions[i].source_end_frame = new_edit_instructions[i + 1].source_start_frame
                 local tl_dur = new_edit_instructions[i].end_frame - new_edit_instructions[i].start_frame
                 local min_src = _source_frames_for_tl_dur(tl_dur, source_fps, timeline_fps)
-                if (new_edit_instructions[i].source_end_frame -
-                    new_edit_instructions[i].source_start_frame) < min_src then
-                  local adj = new_edit_instructions[i].source_start_frame + min_src
-                  new_edit_instructions[i].source_end_frame = adj
+                local cur_s = new_edit_instructions[i].source_start_frame
+                local next_s = new_edit_instructions[i + 1].source_start_frame
+                if (next_s - cur_s) < min_src or
+                    _deliverable_tl_dur(next_s - cur_s, source_fps, timeline_fps) > tl_dur then
+                  new_edit_instructions[i].source_end_frame = cur_s + min_src
+                else
+                  new_edit_instructions[i].source_end_frame = next_s
                 end
               end
             end
@@ -3062,21 +3118,21 @@ local function append_and_link_timeline_items(create_new, task_id)
   -- Preamble: Initial checks for project, timeline, etc. remain the same.
   if not timeline then
     send_result_with_alert("DaVinci Error", "Error initializing current timeline.", task_id)
-    return
+    return false
   end
   if not project_data or not project_data.timeline then
     send_result_with_alert("DaVinci Error", "Project data is missing or malformed.", task_id)
-    return
+    return false
   end
   if not project then
     send_result_with_alert("DaVinci Error", "Could not get current project.", task_id)
-    return
+    return false
   end
 
   media_pool = project:GetMediaPool()
   if not media_pool then
     send_result_with_alert("DaVinci Error", "MediaPool object not available.", task_id)
-    return
+    return false
   end
 
   local timeline_items = {}
@@ -3114,7 +3170,7 @@ local function append_and_link_timeline_items(create_new, task_id)
         local backup_timeline = timeline:DuplicateTimeline()
         if not backup_timeline then
           send_result_with_alert("DaVinci Error", "Could not duplicate current timeline.", task_id)
-          return
+          return false
         end
         timeline:SetName(timeline_name)
         backup_timeline:SetName(og_tl_name)
@@ -3143,7 +3199,7 @@ local function append_and_link_timeline_items(create_new, task_id)
     if not target_timeline then
       send_result_with_alert("DaVinci Error", "Could not create a new timeline after " .. MAX_RETRIES .. " attempts.",
         task_id)
-      return
+      return false
     end
     timeline = target_timeline -- Update global reference
   end
@@ -3312,9 +3368,11 @@ local function append_and_link_timeline_items(create_new, task_id)
     local alert_title = "Append / Link Error"
     local alert_message = "Operation failed after all retries."
     send_result_with_alert(
-      alert_title, alert_message
+      alert_title, alert_message, task_id
     )
+    return false
   end
+  return true
 end
 
 --- @param sync boolean
@@ -3415,7 +3473,9 @@ local function main(sync, task_id)
     TRACKER:complete_task("prepare")
 
     print("Proceeding to create final timeline...")
-    append_and_link_timeline_items(make_new_timeline, task_id)
+    if not append_and_link_timeline_items(make_new_timeline, task_id) then
+      return
+    end
     TRACKER:complete_task("append")
 
     local response_payload = {

@@ -99,7 +99,7 @@ type App struct {
 	ffmpegStatus     FfmpegStatus
 	ffmpegSemaphore  chan struct{}
 	// ----- //
-
+	testEventHook func(name string, data ...any)
 }
 
 // NewApp creates a new App application struct
@@ -137,6 +137,9 @@ func (a *App) SetApplication(app *application.App, window *application.WebviewWi
 }
 
 func (a *App) emitEvent(name string, data ...any) {
+	if a.testEventHook != nil {
+		a.testEventHook(name, data...)
+	}
 	if a.app != nil && a.app.Event != nil {
 		a.app.Event.Emit(name, data...)
 	} else if app := application.Get(); app != nil && app.Event != nil {

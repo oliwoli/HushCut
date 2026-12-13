@@ -642,6 +642,14 @@ def _source_frames_for_tl_dur(tl_dur: int, source_fps: float, timeline_fps: floa
     return max(1, int(math.ceil(tl_dur * (source_fps / timeline_fps) - 1e-9)))
 
 
+def _deliverable_tl_dur(src_dur: int, source_fps: float, timeline_fps: float) -> int:
+    if src_dur <= 0:
+        return 0
+    if timeline_fps <= 1e-9 or source_fps <= 1e-9:
+        return max(1, src_dur)
+    return max(1, int(math.floor(src_dur * (timeline_fps / source_fps) + 1e-9)))
+
+
 def _make_native_uncut_instruction(item: TimelineItem, timeline_fps: float) -> EditInstruction:
     src_fps = item.get("source_fps") or timeline_fps
     if src_fps < 1e-9:
@@ -653,7 +661,9 @@ def _make_native_uncut_instruction(item: TimelineItem, timeline_fps: float) -> E
     src_start = _round_half_up(item.get("source_start_frame", 0.0) * src_to_tl)
     raw_src_end = _round_half_up(item.get("source_end_frame", 0.0) * src_to_tl)
     min_src = _source_frames_for_tl_dur(tl_dur, src_fps, timeline_fps)
-    src_end = max(raw_src_end, src_start + min_src)
+    src_end = raw_src_end
+    if src_end - src_start < min_src or _deliverable_tl_dur(src_end - src_start, src_fps, timeline_fps) > tl_dur:
+        src_end = src_start + min_src
     return {
         "source_start_frame": float(src_start),
         "source_end_frame": float(src_end),
@@ -1128,6 +1138,43 @@ def unify_linked_items_in_project_data(input_otio_path: str) -> None:
                 template_fps = project_fps
             template_orig_src_native = template_item.get("source_start_frame", 0.0) * (template_fps / timeline_fps)
 
+            # Normalize template_item's own instructions so exact integer source bounds
+            # never overshoot timeline duration and stay identical to linked peers.
+            normalized_template = []
+            for inst in template_instructions:
+                tl_start = _round_half_up(inst["start_frame"])
+                tl_end = _round_half_up(inst["end_frame"])
+                tl_dur = tl_end - tl_start
+                if tl_dur <= 0:
+                    continue
+                src_start = _round_half_up(inst["source_start_frame"])
+                src_end = _round_half_up(inst["source_end_frame"])
+                min_src = _source_frames_for_tl_dur(tl_dur, template_fps, timeline_fps)
+                if src_end - src_start < min_src or _deliverable_tl_dur(src_end - src_start, template_fps, timeline_fps) > tl_dur:
+                    src_end = src_start + min_src
+                normalized_template.append(
+                    {
+                        "source_start_frame": float(src_start),
+                        "source_end_frame": float(src_end),
+                        "start_frame": float(tl_start),
+                        "end_frame": float(tl_end),
+                        "enabled": inst.get("enabled", True),
+                    }
+                )
+            if is_keep_silence:
+                for i in range(len(normalized_template) - 1):
+                    normalized_template[i]["end_frame"] = normalized_template[i + 1]["start_frame"]
+                    tl_dur = int(normalized_template[i]["end_frame"] - normalized_template[i]["start_frame"])
+                    min_src = _source_frames_for_tl_dur(tl_dur, template_fps, timeline_fps)
+                    cur_s = int(normalized_template[i]["source_start_frame"])
+                    next_s = int(normalized_template[i + 1]["source_start_frame"])
+                    if next_s - cur_s < min_src or _deliverable_tl_dur(next_s - cur_s, template_fps, timeline_fps) > tl_dur:
+                        normalized_template[i]["source_end_frame"] = float(cur_s + min_src)
+                    else:
+                        normalized_template[i]["source_end_frame"] = float(next_s)
+            template_item["edit_instructions"] = normalized_template
+            template_instructions = normalized_template
+
             logging.info(
                 f"Group {link_id}: Applying template edits from item '{template_item['id']}'."
             )
@@ -1168,12 +1215,14 @@ def unify_linked_items_in_project_data(input_otio_path: str) -> None:
                 if is_keep_silence:
                     for i in range(len(new_instructions) - 1):
                         new_instructions[i]["end_frame"] = new_instructions[i + 1]["start_frame"]
-                        new_instructions[i]["source_end_frame"] = new_instructions[i + 1]["source_start_frame"]
                         tl_dur = int(new_instructions[i]["end_frame"] - new_instructions[i]["start_frame"])
                         min_src = _source_frames_for_tl_dur(tl_dur, target_fps, timeline_fps)
-                        if int(new_instructions[i]["source_end_frame"] - new_instructions[i]["source_start_frame"]) < min_src:
-                            adj = int(new_instructions[i]["source_start_frame"]) + min_src
-                            new_instructions[i]["source_end_frame"] = float(adj)
+                        cur_s = int(new_instructions[i]["source_start_frame"])
+                        next_s = int(new_instructions[i + 1]["source_start_frame"])
+                        if next_s - cur_s < min_src or _deliverable_tl_dur(next_s - cur_s, target_fps, timeline_fps) > tl_dur:
+                            new_instructions[i]["source_end_frame"] = float(cur_s + min_src)
+                        else:
+                            new_instructions[i]["source_end_frame"] = float(next_s)
 
                 target_item["edit_instructions"] = new_instructions
                 logging.info(
@@ -1246,12 +1295,14 @@ def unify_linked_items_in_project_data(input_otio_path: str) -> None:
                 if is_keep_silence:
                     for i in range(len(new_edit_instructions) - 1):
                         new_edit_instructions[i]["end_frame"] = new_edit_instructions[i + 1]["start_frame"]
-                        new_edit_instructions[i]["source_end_frame"] = new_edit_instructions[i + 1]["source_start_frame"]
                         tl_dur = int(new_edit_instructions[i]["end_frame"] - new_edit_instructions[i]["start_frame"])
                         min_src = _source_frames_for_tl_dur(tl_dur, source_fps, timeline_fps)
-                        if int(new_edit_instructions[i]["source_end_frame"] - new_edit_instructions[i]["source_start_frame"]) < min_src:
-                            adj = int(new_edit_instructions[i]["source_start_frame"]) + min_src
-                            new_edit_instructions[i]["source_end_frame"] = float(adj)
+                        cur_s = int(new_edit_instructions[i]["source_start_frame"])
+                        next_s = int(new_edit_instructions[i + 1]["source_start_frame"])
+                        if next_s - cur_s < min_src or _deliverable_tl_dur(next_s - cur_s, source_fps, timeline_fps) > tl_dur:
+                            new_edit_instructions[i]["source_end_frame"] = float(cur_s + min_src)
+                        else:
+                            new_edit_instructions[i]["source_end_frame"] = float(next_s)
 
                 item["edit_instructions"] = new_edit_instructions
                 logging.info(
@@ -2199,7 +2250,8 @@ def main(sync: bool = False, task_id: str = "") -> Optional[bool]:
     TRACKER.complete_task("prepare")
     TRACKER.update_task_progress("append", 1.0, "Adding Clips to Timeline")
 
-    append_and_link_timeline_items(MAKE_NEW_TIMELINE, task_id)
+    if not append_and_link_timeline_items(MAKE_NEW_TIMELINE, task_id):
+        return
 
     TRACKER.complete_task("append")
 
@@ -2558,10 +2610,11 @@ def _append_clips_to_timeline(
 
 def append_and_link_timeline_items(
     create_new_timeline: bool = True, task_id=""
-) -> None:
+) -> bool:
     """
     Appends clips to the timeline, using an optimized auto-linking method where
     possible, and then manually links any remaining clips.
+    Returns True on success, False if an error/alert was already reported.
     """
     global MEDIA_POOL, TIMELINE, PROJECT, PROJECT_DATA
 
@@ -2571,7 +2624,7 @@ def append_and_link_timeline_items(
             alert_message="Error initializing current timeline.",
             alert_title="DaVinci Error",
         )
-        return
+        return False
 
     if not PROJECT_DATA or not PROJECT_DATA.get("timeline"):
         print("Error: Project data is missing or malformed.")
@@ -2580,7 +2633,7 @@ def append_and_link_timeline_items(
             alert_message="Project data is missing or malformed.",
             alert_title="DaVinci Error",
         )
-        return
+        return False
 
     project_data = PROJECT_DATA
 
@@ -2591,7 +2644,7 @@ def append_and_link_timeline_items(
             alert_message="Could not get current project.",
             alert_title="DaVinci Error",
         )
-        return
+        return False
 
     MEDIA_POOL = PROJECT.GetMediaPool()
     media_pool = MEDIA_POOL
@@ -2602,7 +2655,7 @@ def append_and_link_timeline_items(
             alert_message="MediaPool object not available.",
             alert_title="DaVinci Error",
         )
-        return
+        return False
 
     timeline_items = project_data["timeline"].get(
         "video_track_items", []
@@ -2643,7 +2696,7 @@ def append_and_link_timeline_items(
                         alert_message="Could not create new Timeline",
                         task_id=task_id,
                     )
-                    return
+                    return False
                 # we do the dumb switcheroo
                 backup_timeline = TIMELINE.DuplicateTimeline()
                 if not backup_timeline:
@@ -2652,7 +2705,7 @@ def append_and_link_timeline_items(
                         alert_message="Could not duplicate current timeline",
                         task_id=task_id,
                     )
-                    return
+                    return False
                 final_timeline = timeline.SetName(timeline_name)
                 renamed_backup = backup_timeline.SetName(og_tl_name)
 
@@ -2662,7 +2715,7 @@ def append_and_link_timeline_items(
                         alert_message="Could not rename Timeline",
                         task_id=task_id,
                     )
-                    return
+                    return False
                 created_timelines[og_tl_name] += 1
                 PROJECT.SetCurrentTimeline(timeline)
                 break
@@ -2682,7 +2735,7 @@ def append_and_link_timeline_items(
                 alert_message=f"Could not create new timeline after {MAX_RETRIES} attempts.",
                 alert_title="DaVinci Error",
             )
-            return
+            return False
 
     if timeline and tl_needs_clearing:
         # --- Robustly clear edited tracks on the timeline ---
@@ -2742,7 +2795,7 @@ def append_and_link_timeline_items(
             alert_message="Could not get a valid timeline.",
             task_id=task_id,
         )
-        return
+        return False
 
     for track_type, required_count in max_indices.items():
         current_count = timeline.GetTrackCount(track_type)
@@ -2865,6 +2918,12 @@ def append_and_link_timeline_items(
                         all_current_items.extend(TIMELINE.GetItemListInTrack("audio", t) or [])
                     if all_current_items:
                         TIMELINE.DeleteClips(all_current_items)
+                elif bmd_items_from_api:
+                    try:
+                        TIMELINE.SetClipsLinked(bmd_items_from_api, False)
+                    except Exception:
+                        pass
+                    TIMELINE.DeleteClips(bmd_items_from_api)
                 sleep(sleep_time_between)
                 sleep_time_between += 1.5
 
@@ -2875,7 +2934,8 @@ def append_and_link_timeline_items(
             alert_message="Operation failed after all retries.",
             alert_title="Append / Link Error",
         )
-        return
+        return False
+    return True
 
 
 # Add this new global event
@@ -2954,12 +3014,14 @@ class PythonCommandHandler(BaseHTTPRequestHandler):
     """
 
     def _send_json_response(self, status_code, data_dict):
-        """Sends a JSON response with the given status code and data."""
+        """Sends a JSON response with Content-Length so clients don't wait for EOF."""
+        body_bytes = json.dumps(data_dict).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-type", "application/json")
+        self.send_header("Content-Length", str(len(body_bytes)))
+        self.send_header("Connection", "close")
         self.send_header("Authorization", value=AUTH_TOKEN)
         self.end_headers()
-        body_bytes = json.dumps(data_dict).encode("utf-8")
         self.wfile.write(body_bytes)
         self.wfile.flush()
 
@@ -3023,6 +3085,8 @@ class PythonCommandHandler(BaseHTTPRequestHandler):
         # --- Route 3: /command ---
         elif self.path == "/command":
             command = None  # Initialize command here
+            task_id = None
+            response_sent = False
             # --- Command Processing ---
             try:
                 content_length = int(self.headers["Content-Length"])
@@ -3031,8 +3095,10 @@ class PythonCommandHandler(BaseHTTPRequestHandler):
                 command = data.get("command")
                 params = data.get("params", {})
                 task_id = params.get("taskId")
-                self._send_json_response(200, {"status": "accepted"})
+
                 if command == "sync":
+                    self._send_json_response(200, {"status": "accepted"})
+                    response_sent = True
                     send_message_to_go(
                         message_type="taskAck",
                         payload={"message": "started"},
@@ -3050,14 +3116,17 @@ class PythonCommandHandler(BaseHTTPRequestHandler):
                         self._send_json_response(
                             400, {"status": "error", "message": "Missing projectData."}
                         )
+                        response_sent = True
                         return
 
-                    project_data_from_go = ProjectData(**project_data_from_go_raw)
+                    self._send_json_response(200, {"status": "accepted"})
+                    response_sent = True
                     send_message_to_go(
                         message_type="taskAck",
                         payload={"message": "started"},
                         task_id=task_id,
                     )
+                    project_data_from_go = ProjectData(**project_data_from_go_raw)
                     if PROJECT_DATA:
                         PROJECT_DATA = apply_edits_from_go(
                             PROJECT_DATA, project_data_from_go
@@ -3069,6 +3138,8 @@ class PythonCommandHandler(BaseHTTPRequestHandler):
                     return
 
                 elif command == "saveProject":
+                    self._send_json_response(200, {"status": "accepted"})
+                    response_sent = True
                     send_message_to_go(
                         message_type="taskAck",
                         payload={"message": "started"},
@@ -3079,6 +3150,8 @@ class PythonCommandHandler(BaseHTTPRequestHandler):
                 elif command == "setPlayhead":
                     time_value = params.get("time")
                     if time_value is not None and set_timecode(time_value, task_id):
+                        self._send_json_response(200, {"status": "accepted"})
+                        response_sent = True
                         send_message_to_go(
                             message_type="taskAck",
                             payload={"message": "started"},
@@ -3089,6 +3162,7 @@ class PythonCommandHandler(BaseHTTPRequestHandler):
                             400,
                             {"status": "error", "message": "Could not set playhead."},
                         )
+                        response_sent = True
                     return
 
                 # IMPORTANT: The shutdown command is now handled by the /shutdown endpoint, not here.
@@ -3099,22 +3173,29 @@ class PythonCommandHandler(BaseHTTPRequestHandler):
                         400,
                         {"status": "error", "message": f"Unknown command: {command}"},
                     )
+                    response_sent = True
                     return
 
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError) as e:
                 print(
                     f"Python Command Server: Invalid JSON received from Go for /command. for command {command}"
                 )
-                self._send_json_response(
-                    400, {"status": "error", "message": "Invalid JSON format."}
-                )
+                if not response_sent:
+                    self._send_json_response(
+                        400, {"status": "error", "message": "Invalid JSON format."}
+                    )
+                elif task_id:
+                    send_result_with_alert("Command Error", str(e), task_id)
             except Exception as e:
                 print(f"Python Command Server: Error processing command: {e}")
                 print(traceback.format_exc())
-                self._send_json_response(
-                    500,
-                    {"status": "error", "message": f"Internal server error: {str(e)}"},
-                )
+                if not response_sent:
+                    self._send_json_response(
+                        500,
+                        {"status": "error", "message": f"Internal server error: {str(e)}"},
+                    )
+                elif task_id:
+                    send_result_with_alert("Internal Error", str(e), task_id)
             return
 
         # --- Fallback: Not Found ---

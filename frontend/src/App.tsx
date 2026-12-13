@@ -1190,9 +1190,12 @@ export default function App() {
         }
 
         if (data.progress != null) {
+          // Keep progress below 100 until the "finished" event delivers the elapsed time.
+          const capped = Math.min(data.progress, 99);
           setProgress((prev) => {
-            if (prev === null) return data.progress;
-            return data.progress < prev ? prev : data.progress;
+            if (prev === null) return capped;
+            if (prev >= 100) return prev;
+            return capped < prev ? prev : capped;
           });
         }
 
@@ -1204,6 +1207,7 @@ export default function App() {
       console.log("showFinalTimelineProgress");
       timeStartedRef.current = Date.now();
       timeFinishedRef.current = null;
+      setTotalTime(0);
       setProgress(0);
       setMessage("Preparing");
       setShowFinalProgress(true);
@@ -1225,7 +1229,13 @@ export default function App() {
       }, 50);
     });
 
-    // const off4 = EventsOn("ffmpeg:installed", () => {
+    const off4 = EventsOn("hideFinalTimelineProgress", () => {
+      console.log("hideFinalTimelineProgress");
+      setShowFinalProgress(false);
+      setProgress(null);
+    });
+
+    // const off5 = EventsOn("ffmpeg:installed", () => {
     //   toast.success("FFmpeg downloaded successfully!");
     // });
 
@@ -1233,7 +1243,8 @@ export default function App() {
       off1();
       off2();
       off3();
-      //off4();
+      off4();
+      //off5();
     };
   }, []);
 

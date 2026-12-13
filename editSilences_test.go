@@ -399,8 +399,11 @@ func TestCalculateAndStoreEditsForTimeline_MixedFPSMatrixAndUncutNativeScaling(t
 						t.Errorf("tlFPS=%.3f srcFPS=%.3f edit %d non-positive dur tl=%d src=%d", tlFPS, srcFPS, i, eTLDur, eSrcDur)
 					}
 					deliverable := deliverableTimelineDuration(eSrcDur, srcFPS, tlFPS)
-					if deliverable < eTLDur {
-						t.Errorf("tlFPS=%.3f srcFPS=%.3f edit %d deliverable=%d < tlDur=%d (Resolve would shrink clip!)",
+					if srcFPS >= tlFPS && deliverable != eTLDur {
+						t.Errorf("tlFPS=%.3f srcFPS=%.3f edit %d deliverable=%d != tlDur=%d",
+							tlFPS, srcFPS, i, deliverable, eTLDur)
+					} else if deliverable != eTLDur {
+						t.Errorf("tlFPS=%.3f srcFPS=%.3f edit %d deliverable=%d != tlDur=%d (Resolve would place different duration!)",
 							tlFPS, srcFPS, i, deliverable, eTLDur)
 					}
 					if i < len(edits)-1 {
@@ -475,11 +478,70 @@ func TestCreateEditsWithOptionalSilence_Dense2997To25PreserveSilenceNoOverflow(t
 		}
 		tlDur := int64(e.EndFrame - e.StartFrame)
 		srcDur := int64(e.SourceEndFrame - e.SourceStartFrame)
-		if deliverableTimelineDuration(srcDur, sourceFPS, timelineFPS) < tlDur {
-			t.Errorf("edit %d deliverable=%d < tlDur=%d", i, deliverableTimelineDuration(srcDur, sourceFPS, timelineFPS), tlDur)
+		if deliverableTimelineDuration(srcDur, sourceFPS, timelineFPS) != tlDur {
+			t.Errorf("edit %d deliverable=%d != tlDur=%d", i, deliverableTimelineDuration(srcDur, sourceFPS, timelineFPS), tlDur)
 		}
 		if i < len(edits)-1 && edits[i+1].StartFrame != e.EndFrame {
 			t.Errorf("timeline gap between %d and %d: %.1f vs %.1f", i, i+1, e.EndFrame, edits[i+1].StartFrame)
+		}
+	}
+}
+
+func TestCreateEditsWithOptionalSilence_FractionalFFmpegSilencesNoOvershoot(t *testing.T) {
+	// Reproduces the exact bug observed with low minDuration on hushcut-test:
+	// hundreds of fractional sub-frame FFmpeg silence timestamps at 25/23.976/24/29.97/50/59.94/60 fps
+	// must NEVER produce source spans whose deliverable timeline duration exceeds (EndFrame - StartFrame).
+	sourceRates := []float64{23.976, 24.0, 25.0, 29.97, 50.0, 59.94, 60.0}
+	timelineRates := []float64{24.0, 25.0}
+
+	for _, tlFPS := range timelineRates {
+		for _, srcFPS := range sourceRates {
+			// ~120 seconds of source media, placed at non-zero timeline offset
+			tlDur := 120.0 * tlFPS
+			srcDur := 120.0 * srcFPS
+			clip := ClipData{
+				StartFrame:       10524.0,
+				EndFrame:         10524.0 + tlDur,
+				SourceStartFrame: 0.0,
+				SourceEndFrame:   srcDur,
+			}
+
+			// Generate 300 fractional silences simulating low minDuration (0.04s .. 0.19s)
+			// with irrational/sub-frame boundaries in seconds -> fractional source frames.
+			var silences []SilenceInterval
+			tSec := 0.037
+			for k := 0; k < 300 && tSec+0.25 < 119.5; k++ {
+				soundSec := 0.073 + float64(k%7)*0.031
+				silSec := 0.041 + float64(k%5)*0.029
+				sStart := (tSec + soundSec) * srcFPS
+				sEnd := (tSec + soundSec + silSec) * srcFPS
+				silences = append(silences, SilenceInterval{Start: sStart, End: sEnd})
+				tSec += soundSec + silSec
+			}
+
+			for _, keepSilence := range []bool{false, true} {
+				edits := CreateEditsWithOptionalSilence(clip, silences, srcFPS, tlFPS, keepSilence)
+				if len(edits) < 100 {
+					t.Fatalf("tlFPS=%.2f srcFPS=%.3f keep=%v expected >=100 edits, got %d", tlFPS, srcFPS, keepSilence, len(edits))
+				}
+
+				for i, e := range edits {
+					eTLDur := int64(e.EndFrame - e.StartFrame)
+					eSrcDur := int64(e.SourceEndFrame - e.SourceStartFrame)
+					if eTLDur <= 0 || eSrcDur <= 0 {
+						t.Fatalf("tlFPS=%.2f srcFPS=%.3f keep=%v edit %d non-positive tl=%d src=%d", tlFPS, srcFPS, keepSilence, i, eTLDur, eSrcDur)
+					}
+					deliv := deliverableTimelineDuration(eSrcDur, srcFPS, tlFPS)
+					if deliv != eTLDur {
+						t.Fatalf("tlFPS=%.2f srcFPS=%.3f keep=%v edit %d: deliverable=%d != tlDur=%d (src=[%.0f..%.0f), tl=[%.0f..%.0f))",
+							tlFPS, srcFPS, keepSilence, i, deliv, eTLDur, e.SourceStartFrame, e.SourceEndFrame, e.StartFrame, e.EndFrame)
+					}
+					if i < len(edits)-1 && edits[i+1].StartFrame != e.EndFrame {
+						t.Fatalf("tlFPS=%.2f srcFPS=%.3f keep=%v gap/overlap between %d and %d: %.0f vs %.0f",
+							tlFPS, srcFPS, keepSilence, i, i+1, e.EndFrame, edits[i+1].StartFrame)
+					}
+				}
+			}
 		}
 	}
 }

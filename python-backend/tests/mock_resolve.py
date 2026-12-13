@@ -289,6 +289,23 @@ class MockTimeline:
         new_s = item._start
         new_e = item._start + item._dur
         track = self._tracks[item.track_type][item.track_index - 1]
+
+        # Match empirically measured Resolve behavior: if an existing clip covers new_s
+        # (ex_s <= new_s < ex_e), Resolve preserves the existing clip and trims the
+        # incoming clip's left edge forward to ex_e.
+        for ex in sorted(track, key=lambda it: it._start):
+            ex_s = ex._start
+            ex_e = ex._start + ex._dur
+            if ex_s <= new_s < ex_e:
+                delta = ex_e - new_s
+                new_s = ex_e
+                item._start = new_s
+                item._dur -= delta
+                item._left_offset += delta
+                if item._dur <= 0:
+                    return
+                new_e = new_s + item._dur
+
         updated: List[MockTimelineItem] = []
 
         for ex in track:
@@ -298,21 +315,6 @@ class MockTimeline:
             if ex_e <= new_s or ex_s >= new_e:
                 updated.append(ex)
                 continue
-            # Left remnant
-            if ex_s < new_s:
-                left = MockTimelineItem(
-                    mpi=ex._mpi,
-                    track_type=ex.track_type,
-                    track_index=ex.track_index,
-                    start_frame=ex_s,
-                    dur_frames=new_s - ex_s,
-                    left_offset_tl=ex._left_offset,
-                    timeline=self,
-                    audio_mapping=ex._audio_mapping,
-                    link_group_id=ex._link_group_id,
-                )
-                left._color = ex._color
-                updated.append(left)
             # Right remnant
             if ex_e > new_e:
                 delta = new_e - ex_s

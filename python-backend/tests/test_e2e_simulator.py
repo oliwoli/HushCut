@@ -334,6 +334,93 @@ class TestHushCutE2ESimulator(unittest.TestCase):
         self.assertEqual(v_items[0].GetStart(True), 90000.0)
         self.assertEqual(v_items[-1].GetEnd(True), 90200.0)
 
+    def test_10_fractional_ffmpeg_silences_4ch_mono_low_min_duration(self) -> None:
+        """
+        Reproduces the exact hushcut-test failure:
+        4-channel mono Canon-style 25fps + 50fps clips with only 1 audio track on the timeline,
+        hundreds of sub-frame fractional FFmpeg silences (simulating low minDuration),
+        and verifies 0 missing clips, 0 retries, and 0 unlinked clips.
+        """
+        resolve = MockResolve("Fractional4Mono", project_fps=25.0)
+        proj = resolve.GetProjectManager().GetCurrentProject()
+        mp = proj.GetMediaPool()
+        tl = mp.CreateEmptyTimeline("CanonSingleTrack")
+
+        mpi50 = MockMediaPoolItem("/media/canon50.mov", fps=50.0, total_frames=10000, audio_streams=[1, 1, 1, 1])
+        mpi25 = MockMediaPoolItem("/media/canon25.mov", fps=25.0, total_frames=15000, audio_streams=[1, 1, 1, 1])
+
+        # With only 1 audio track on timeline, Resolve places ch1 on A1 without spillover.
+        mp.AppendToTimeline([
+            {"mediaPoolItem": mpi50, "startFrame": 0, "endFrame": 8000, "recordFrame": 0},
+            {"mediaPoolItem": mpi25, "startFrame": 0, "endFrame": 12000, "recordFrame": 4000},
+        ])
+
+        def fractional_silences(audio_items, tl_fps):
+            out = {}
+            for item in audio_items:
+                sils = []
+                t = 0.037
+                max_sec = (item["end_frame"] - item["start_frame"]) / tl_fps - 0.5
+                k = 0
+                while t + 0.25 < max_sec and k < 350:
+                    snd = 0.073 + (k % 7) * 0.031
+                    sil = 0.041 + (k % 5) * 0.029
+                    sils.append({"start": t + snd, "end": t + snd + sil})
+                    t += snd + sil
+                    k += 1
+                out[item["id"]] = sils
+            return out
+
+        for keep_sil in (False, True):
+            proj.SetCurrentTimeline(tl)
+            orig_verify = HushCut._verify_timeline_state
+            verify_calls = []
+
+            def spy_verify(timeline, expected_clips, attempt_num):
+                ok = orig_verify(timeline, expected_clips, attempt_num)
+                verify_calls.append((attempt_num, ok))
+                return ok
+
+            HushCut._verify_timeline_state = spy_verify
+            try:
+                res_tl, pd = run_hushcut_pipeline(
+                    resolve, proj, tl, fractional_silences, keep_silence=keep_sil,
+                    new_timeline_prefix=f"Frac_{'keep' if keep_sil else 'cut'}",
+                )
+            finally:
+                HushCut._verify_timeline_state = orig_verify
+
+            self.assertEqual(verify_calls, [(1, True)], f"Expected Attempt 1 pass with 0 retries, got {verify_calls}")
+            audit = self._assert_audit_clean(res_tl, pd, keep_silence=keep_sil)
+            self.assertGreater(audit["total_v"], 600)
+            self.assertEqual(audit["total_v"], audit["total_a"])
+
+    def test_11_24fps_on_25fps_timeline_undeliverable_24_frame_cut(self) -> None:
+        resolve = MockResolve("FPS24In25", project_fps=25.0)
+        proj = resolve.GetProjectManager().GetCurrentProject()
+        mp = proj.GetMediaPool()
+        tl = mp.CreateEmptyTimeline("Clip24In25")
+
+        cam24 = MockMediaPoolItem("/media/cam24.mov", fps=24.0, total_frames=480, audio_streams=[1])
+        mp.AppendToTimeline([{"mediaPoolItem": cam24, "startFrame": 0, "endFrame": 240, "recordFrame": 0}])
+
+        # 24 timeline frames at 25fps (0.96s) cannot be produced by integer 24fps source frames (23->23, 24->25)
+        def silences_24f(audio_items, tl_fps):
+            return {
+                audio_items[0]["id"]: [
+                    {"start": 24.0 / 25.0, "end": 49.0 / 25.0},
+                    {"start": 73.0 / 25.0, "end": 98.0 / 25.0},
+                ]
+            }
+
+        for keep_sil in (False, True):
+            proj.SetCurrentTimeline(tl)
+            res_tl, pd = run_hushcut_pipeline(
+                resolve, proj, tl, silences_24f, keep_silence=keep_sil,
+                new_timeline_prefix=f"Clip24_{'keep' if keep_sil else 'cut'}",
+            )
+            self._assert_audit_clean(res_tl, pd, keep_silence=keep_sil)
+
 
 if __name__ == "__main__":
     unittest.main()

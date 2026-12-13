@@ -88,7 +88,9 @@ def create_edits_with_optional_silence_go(
         if tl_dur <= 0:
             return []
         min_src = source_frames_for_tl_dur(tl_dur, source_fps, timeline_fps)
-        src_end = max(clip_src_end_int, clip_src_start_int + min_src)
+        src_end = clip_src_end_int
+        if src_end - clip_src_start_int < min_src or deliverable_timeline_duration(src_end - clip_src_start_int, source_fps, timeline_fps) > tl_dur:
+            src_end = clip_src_start_int + min_src
         return [{
             "source_start_frame": float(clip_src_start_int),
             "source_end_frame": float(src_end),
@@ -109,17 +111,17 @@ def create_edits_with_optional_silence_go(
         if src_start_int >= clip_src_end_int:
             return
         min_src = source_frames_for_tl_dur(tl_dur_frames, source_fps, timeline_fps)
-        src_end_int = go_round(src_end)
-        if src_end_int - src_start_int < min_src:
-            src_end_int = src_start_int + min_src
+        src_end_int = src_start_int + min_src
         if src_end_int > clip_src_end_int:
             src_end_int = clip_src_end_int
             avail_src = src_end_int - src_start_int
             if avail_src <= 0:
                 return
-            max_tl = deliverable_timeline_duration(avail_src, source_fps, timeline_fps)
-            if tl_dur_frames > max_tl:
-                tl_end = tl_start + max_tl
+            tl_end = tl_start + deliverable_timeline_duration(avail_src, source_fps, timeline_fps)
+        else:
+            delivered_tl = deliverable_timeline_duration(src_end_int - src_start_int, source_fps, timeline_fps)
+            if delivered_tl != tl_dur_frames and not keep_silence_segments:
+                tl_end = tl_start + delivered_tl
         if tl_end <= tl_start or src_end_int <= src_start_int:
             return
         edits.append({
@@ -180,44 +182,108 @@ def create_edits_with_optional_silence_go(
 
     if keep_silence_segments:
         if edits:
-            for e in edits:
-                tl_offset = int(e["start_frame"]) - clip_start_int
+            def recompute_src_start(idx: int) -> None:
+                tl_offset = int(edits[idx]["start_frame"]) - clip_start_int
                 src_start = clip_src_start_int + go_round(float(tl_offset) * source_fps / timeline_fps)
                 if src_start < clip_src_start_int:
                     src_start = clip_src_start_int
                 if src_start > clip_src_end_int - 1:
                     src_start = clip_src_end_int - 1
-                e["source_start_frame"] = float(src_start)
-            for i in range(len(edits) - 1):
+                edits[idx]["source_start_frame"] = float(src_start)
+
+            for i in range(len(edits)):
+                recompute_src_start(i)
+
+            i = 0
+            while i < len(edits) - 1:
                 edits[i]["end_frame"] = edits[i + 1]["start_frame"]
                 tl_dur = int(edits[i]["end_frame"] - edits[i]["start_frame"])
+                if tl_dur <= 0:
+                    del edits[i]
+                    if i > 0 and i < len(edits):
+                        edits[i]["start_frame"] = edits[i - 1]["end_frame"]
+                        recompute_src_start(i)
+                    continue
                 min_src = source_frames_for_tl_dur(tl_dur, source_fps, timeline_fps)
                 cur_src_start = int(edits[i]["source_start_frame"])
                 next_src_start = int(edits[i + 1]["source_start_frame"])
                 src_end = next_src_start
-                if src_end - cur_src_start < min_src:
+                if src_end - cur_src_start < min_src or deliverable_timeline_duration(src_end - cur_src_start, source_fps, timeline_fps) > tl_dur:
                     src_end = cur_src_start + min_src
                 if src_end > clip_src_end_int:
                     src_end = clip_src_end_int
+                if src_end <= cur_src_start:
+                    del edits[i]
+                    if i > 0 and i < len(edits):
+                        edits[i]["start_frame"] = edits[i - 1]["end_frame"]
+                        recompute_src_start(i)
+                    continue
+                delivered = deliverable_timeline_duration(src_end - cur_src_start, source_fps, timeline_fps)
+                if delivered != tl_dur:
+                    if delivered > tl_dur and src_end - 1 > cur_src_start:
+                        d2 = deliverable_timeline_duration(src_end - 1 - cur_src_start, source_fps, timeline_fps)
+                        if d2 > 0 and d2 <= tl_dur:
+                            src_end -= 1
+                            delivered = d2
+                    edits[i]["end_frame"] = edits[i]["start_frame"] + float(delivered)
+                    edits[i + 1]["start_frame"] = edits[i]["end_frame"]
+                    if edits[i + 1]["start_frame"] < edits[i + 1]["end_frame"]:
+                        recompute_src_start(i + 1)
+                    elif i + 1 == len(edits) - 1:
+                        edits[i]["source_end_frame"] = float(src_end)
+                        edits = edits[: i + 1]
+                        break
+                    else:
+                        edits[i + 2]["start_frame"] = edits[i]["end_frame"]
+                        del edits[i + 1]
+                        recompute_src_start(i + 1)
+                        edits[i]["source_end_frame"] = float(src_end)
+                        i += 1
+                        continue
                 edits[i]["source_end_frame"] = float(src_end)
-            last = edits[-1]
-            last["source_end_frame"] = float(clip_src_end_int)
-            avail = int(last["source_end_frame"] - last["source_start_frame"])
-            if avail > 0:
-                max_tl = deliverable_timeline_duration(avail, source_fps, timeline_fps)
-                if int(last["end_frame"] - last["start_frame"]) > max_tl:
-                    last["end_frame"] = last["start_frame"] + float(max_tl)
+                i += 1
+
+            if edits:
+                last = edits[-1]
+                last_tl = int(last["end_frame"] - last["start_frame"])
+                if last_tl > 0:
+                    last_src_start = int(last["source_start_frame"])
+                    min_src = source_frames_for_tl_dur(last_tl, source_fps, timeline_fps)
+                    last_src_end = clip_src_end_int
+                    avail = last_src_end - last_src_start
+                    if avail > min_src or (avail > 0 and deliverable_timeline_duration(avail, source_fps, timeline_fps) > last_tl):
+                        cand_end = last_src_start + min_src
+                        if cand_end <= clip_src_end_int:
+                            last_src_end = cand_end
+                    avail = last_src_end - last_src_start
+                    if avail > 0:
+                        max_tl = deliverable_timeline_duration(avail, source_fps, timeline_fps)
+                        if max_tl > last_tl and avail > 1:
+                            d2 = deliverable_timeline_duration(avail - 1, source_fps, timeline_fps)
+                            if d2 > 0 and d2 <= last_tl:
+                                last_src_end -= 1
+                                max_tl = d2
+                        last["source_end_frame"] = float(last_src_end)
+                        last["end_frame"] = last["start_frame"] + float(max_tl)
             edits = [
                 e for e in edits
                 if e["end_frame"] > e["start_frame"] and e["source_end_frame"] > e["source_start_frame"]
             ]
     else:
         cursor = go_round(clip_data["start_frame"])
+        filtered_edits: List[Dict[str, Any]] = []
         for e in edits:
-            tl_dur = int(e["end_frame"] - e["start_frame"])
+            src_dur = int(e["source_end_frame"] - e["source_start_frame"])
+            if src_dur <= 0:
+                continue
+            tl_dur = deliverable_timeline_duration(src_dur, source_fps, timeline_fps)
+            if tl_dur <= 0:
+                continue
             e["start_frame"] = float(cursor)
             e["end_frame"] = float(cursor + tl_dur)
             cursor += tl_dur
+            filtered_edits.append(e)
+        edits = filtered_edits
 
     return edits
 
@@ -245,7 +311,9 @@ def simulate_go_calculate_edits(
                     src_start = go_round(item["source_start_frame"] * src_to_tl_ratio)
                     raw_src_end = go_round(item["source_end_frame"] * src_to_tl_ratio)
                     min_src = source_frames_for_tl_dur(tl_dur, item_fps, timeline_fps)
-                    src_end = max(raw_src_end, src_start + min_src)
+                    src_end = raw_src_end
+                    if src_end - src_start < min_src or deliverable_timeline_duration(src_end - src_start, item_fps, timeline_fps) > tl_dur:
+                        src_end = src_start + min_src
                     item["edit_instructions"] = [{
                         "source_start_frame": float(src_start),
                         "source_end_frame": float(src_end),
@@ -378,22 +446,40 @@ def strict_audit_timeline(tl: Any, pd: Dict[str, Any], keep_silence: bool) -> Di
                 dur = round(e["end_frame"]) - round(e["start_frame"])
                 if dur < 1:
                     continue
+                is_audio_only = item.get("source_file_path", "").lower().endswith(".wav") or (
+                    item.get("bmd_mpi") is not None and item["bmd_mpi"].GetClipProperty("Type") == "Audio"
+                )
+                eff_fps = tl_fps if is_audio_only else src_fps
+                src_start = round(e["source_start_frame"])
+                src_end = round(e["source_end_frame"])
+                delivered = deliverable_timeline_duration(src_end - src_start, eff_fps, tl_fps)
+                if delivered != dur:
+                    # Record as a deliverable duration mismatch in exp entry so errors list catches it
+                    exp_deliverable_err = (
+                        f"{tt} T{item['track_index']} ({item['name']} @ {round(e['start_frame'])}): "
+                        f"deliverable={delivered} != tl_dur={dur} (src=[{src_start}..{src_end}), fps={eff_fps}->{tl_fps})"
+                    )
+                else:
+                    exp_deliverable_err = None
                 exp_by_track.setdefault((tt, item["track_index"]), []).append({
                     "start": round(e["start_frame"]),
                     "end": round(e["end_frame"]),
                     "dur": dur,
-                    "src_start": round(e["source_start_frame"]),
-                    "src_end": round(e["source_end_frame"]),
+                    "src_start": src_start,
+                    "src_end": src_end,
                     "src_fps": src_fps,
                     "link_group_id": item.get("link_group_id"),
                     "enabled": e.get("enabled", True),
                     "name": item["name"],
-                    "is_audio_only": item.get("source_file_path", "").lower().endswith(".wav") or (
-                        item.get("bmd_mpi") is not None and item["bmd_mpi"].GetClipProperty("Type") == "Audio"
-                    ),
+                    "is_audio_only": is_audio_only,
+                    "deliverable_err": exp_deliverable_err,
                 })
 
     errors: List[str] = []
+    for exps_list in exp_by_track.values():
+        for ex in exps_list:
+            if ex.get("deliverable_err"):
+                errors.append(ex["deliverable_err"])
     total_v = 0
     total_a = 0
 

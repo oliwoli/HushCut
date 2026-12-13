@@ -88,7 +88,7 @@ func defaultUncutEditInstruction(item *TimelineItem, timelineFPS float64) []Edit
 	srcStart := round(item.SourceStartFrame * srcToTlRatio)
 	srcEnd := round(item.SourceEndFrame * srcToTlRatio)
 	minSrc := sourceFramesForTimelineDuration(tlDur, itemFPS, timelineFPS)
-	if srcEnd-srcStart < minSrc {
+	if srcEnd-srcStart < minSrc || deliverableTimelineDuration(srcEnd-srcStart, itemFPS, timelineFPS) > tlDur {
 		srcEnd = srcStart + minSrc
 	}
 	return []EditInstruction{
@@ -137,7 +137,7 @@ func CreateEditsWithOptionalSilence(
 		}
 		srcEnd := clipSrcEndInt
 		minSrc := sourceFramesForTimelineDuration(tlDur, sourceFPS, timelineFPS)
-		if srcEnd-clipSrcStartInt < minSrc {
+		if srcEnd-clipSrcStartInt < minSrc || deliverableTimelineDuration(srcEnd-clipSrcStartInt, sourceFPS, timelineFPS) > tlDur {
 			srcEnd = clipSrcStartInt + minSrc
 		}
 		return []EditInstruction{{
@@ -170,19 +170,18 @@ func CreateEditsWithOptionalSilence(
 		}
 
 		minSourceDuration := sourceFramesForTimelineDuration(timelineDurationFrames, sourceFPS, timelineFPS)
-		srcEndInt := round(srcEnd)
-		if srcEndInt-srcStartInt < minSourceDuration {
-			srcEndInt = srcStartInt + minSourceDuration
-		}
+		srcEndInt := srcStartInt + minSourceDuration
 		if srcEndInt > clipSrcEndInt {
 			srcEndInt = clipSrcEndInt
 			availSrc := srcEndInt - srcStartInt
 			if availSrc <= 0 {
 				return
 			}
-			maxDeliverableTL := deliverableTimelineDuration(availSrc, sourceFPS, timelineFPS)
-			if timelineDurationFrames > maxDeliverableTL {
-				tlEnd = tlStart + maxDeliverableTL
+			tlEnd = tlStart + deliverableTimelineDuration(availSrc, sourceFPS, timelineFPS)
+		} else {
+			deliveredTL := deliverableTimelineDuration(srcEndInt-srcStartInt, sourceFPS, timelineFPS)
+			if deliveredTL != timelineDurationFrames && !keepSilenceSegments {
+				tlEnd = tlStart + deliveredTL
 			}
 		}
 		if tlEnd <= tlStart || srcEndInt <= srcStartInt {
@@ -271,8 +270,8 @@ func CreateEditsWithOptionalSilence(
 	// Final Continuity Pass: guarantee zero timeline gaps and Resolve-deliverable durations.
 	if keepSilenceSegments {
 		if len(edits) > 0 {
-			for i := range edits {
-				tlOffset := int64(edits[i].StartFrame) - clipStartInt
+			recomputeSrcStart := func(idx int) {
+				tlOffset := int64(edits[idx].StartFrame) - clipStartInt
 				srcStart := clipSrcStartInt + round(float64(tlOffset)*sourceFPS/timelineFPS)
 				if srcStart < clipSrcStartInt {
 					srcStart = clipSrcStartInt
@@ -280,30 +279,97 @@ func CreateEditsWithOptionalSilence(
 				if srcStart > clipSrcEndInt-1 {
 					srcStart = clipSrcEndInt - 1
 				}
-				edits[i].SourceStartFrame = float64(srcStart)
+				edits[idx].SourceStartFrame = float64(srcStart)
 			}
-			for i := 0; i < len(edits)-1; i++ {
+			for i := range edits {
+				recomputeSrcStart(i)
+			}
+			i := 0
+			for i < len(edits)-1 {
 				edits[i].EndFrame = edits[i+1].StartFrame
 				tlDur := int64(edits[i].EndFrame - edits[i].StartFrame)
+				if tlDur <= 0 {
+					edits = append(edits[:i], edits[i+1:]...)
+					if i > 0 && i < len(edits) {
+						edits[i].StartFrame = edits[i-1].EndFrame
+						recomputeSrcStart(i)
+					}
+					continue
+				}
 				minSrc := sourceFramesForTimelineDuration(tlDur, sourceFPS, timelineFPS)
 				curSrcStart := int64(edits[i].SourceStartFrame)
 				nextSrcStart := int64(edits[i+1].SourceStartFrame)
 				srcEnd := nextSrcStart
-				if srcEnd-curSrcStart < minSrc {
+				if srcEnd-curSrcStart < minSrc || deliverableTimelineDuration(srcEnd-curSrcStart, sourceFPS, timelineFPS) > tlDur {
 					srcEnd = curSrcStart + minSrc
 				}
 				if srcEnd > clipSrcEndInt {
 					srcEnd = clipSrcEndInt
 				}
+				if srcEnd <= curSrcStart {
+					edits = append(edits[:i], edits[i+1:]...)
+					if i > 0 && i < len(edits) {
+						edits[i].StartFrame = edits[i-1].EndFrame
+						recomputeSrcStart(i)
+					}
+					continue
+				}
+				delivered := deliverableTimelineDuration(srcEnd-curSrcStart, sourceFPS, timelineFPS)
+				if delivered != tlDur {
+					if delivered > tlDur && srcEnd-1 > curSrcStart {
+						d2 := deliverableTimelineDuration(srcEnd-1-curSrcStart, sourceFPS, timelineFPS)
+						if d2 > 0 && d2 <= tlDur {
+							srcEnd--
+							delivered = d2
+						}
+					}
+					edits[i].EndFrame = edits[i].StartFrame + float64(delivered)
+					edits[i+1].StartFrame = edits[i].EndFrame
+					if edits[i+1].StartFrame < edits[i+1].EndFrame {
+						recomputeSrcStart(i + 1)
+					} else if i+1 == len(edits)-1 {
+						edits[i].SourceEndFrame = float64(srcEnd)
+						edits = edits[:i+1]
+						break
+					} else {
+						edits[i+2].StartFrame = edits[i].EndFrame
+						edits = append(edits[:i+1], edits[i+2:]...)
+						recomputeSrcStart(i + 1)
+						edits[i].SourceEndFrame = float64(srcEnd)
+						i++
+						continue
+					}
+				}
 				edits[i].SourceEndFrame = float64(srcEnd)
+				i++
 			}
-			last := &edits[len(edits)-1]
-			last.SourceEndFrame = float64(clipSrcEndInt)
-			avail := int64(last.SourceEndFrame - last.SourceStartFrame)
-			if avail > 0 {
-				maxTL := deliverableTimelineDuration(avail, sourceFPS, timelineFPS)
-				if int64(last.EndFrame-last.StartFrame) > maxTL {
-					last.EndFrame = last.StartFrame + float64(maxTL)
+			if len(edits) > 0 {
+				last := &edits[len(edits)-1]
+				lastTL := int64(last.EndFrame - last.StartFrame)
+				if lastTL > 0 {
+					lastSrcStart := int64(last.SourceStartFrame)
+					minSrc := sourceFramesForTimelineDuration(lastTL, sourceFPS, timelineFPS)
+					lastSrcEnd := clipSrcEndInt
+					avail := lastSrcEnd - lastSrcStart
+					if avail > minSrc || (avail > 0 && deliverableTimelineDuration(avail, sourceFPS, timelineFPS) > lastTL) {
+						candEnd := lastSrcStart + minSrc
+						if candEnd <= clipSrcEndInt {
+							lastSrcEnd = candEnd
+						}
+					}
+					avail = lastSrcEnd - lastSrcStart
+					if avail > 0 {
+						maxTL := deliverableTimelineDuration(avail, sourceFPS, timelineFPS)
+						if maxTL > lastTL && avail > 1 {
+							d2 := deliverableTimelineDuration(avail-1, sourceFPS, timelineFPS)
+							if d2 > 0 && d2 <= lastTL {
+								lastSrcEnd--
+								maxTL = d2
+							}
+						}
+						last.SourceEndFrame = float64(lastSrcEnd)
+						last.EndFrame = last.StartFrame + float64(maxTL)
+					}
 				}
 			}
 			filtered := edits[:0]
@@ -316,12 +382,22 @@ func CreateEditsWithOptionalSilence(
 		}
 	} else {
 		cursor := round(clipData.StartFrame)
+		filtered := edits[:0]
 		for i := range edits {
-			tlDur := int64(edits[i].EndFrame - edits[i].StartFrame)
+			srcDur := int64(edits[i].SourceEndFrame - edits[i].SourceStartFrame)
+			if srcDur <= 0 {
+				continue
+			}
+			tlDur := deliverableTimelineDuration(srcDur, sourceFPS, timelineFPS)
+			if tlDur <= 0 {
+				continue
+			}
 			edits[i].StartFrame = float64(cursor)
 			edits[i].EndFrame = float64(cursor + tlDur)
 			cursor += tlDur
+			filtered = append(filtered, edits[i])
 		}
+		edits = filtered
 	}
 
 	return edits

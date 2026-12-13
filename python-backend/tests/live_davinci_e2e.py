@@ -324,6 +324,63 @@ def main() -> None:
 
         assert snapshot_for_parity(res_live24) == snapshot_for_parity(res_mock24), "1:1 Parity mismatch on 24fps custom timeline!"
         print(f"  PASS (24fps custom): V={audit_live24['total_v']}, A={audit_live24['total_a']}, 1:1 parity with MockResolve verified!")
+
+        # Scenario 5: Fractional sub-frame dense cuts on 4-mono single-track Canon-like clips (low minDuration repro)
+        print("\n=== Live E2E Scenario 5: Fractional Sub-Frame Dense Cuts (4-Mono Single-Track) ===")
+        live_tl_frac = mp.CreateEmptyTimeline("_hc_e2e_frac")
+        live_tl_frac.SetStartTimecode("00:00:00:00")
+        proj.SetCurrentTimeline(live_tl_frac)
+        mp.AppendToTimeline([
+            {"mediaPoolItem": live_mpis["clip_50_4mono"], "startFrame": 0, "endFrame": 450, "recordFrame": 0},
+            {"mediaPoolItem": live_mpis["clip_25_2ch"], "startFrame": 0, "endFrame": 225, "recordFrame": 225},
+        ])
+
+        mock_tl_frac = mock_mp.CreateEmptyTimeline("_hc_e2e_frac")
+        mock_tl_frac.SetStartTimecode("00:00:00:00")
+        mock_proj.SetCurrentTimeline(mock_tl_frac)
+        mock_mp.AppendToTimeline([
+            {"mediaPoolItem": mock_mpis["clip_50_4mono"], "startFrame": 0, "endFrame": 450, "recordFrame": 0},
+            {"mediaPoolItem": mock_mpis["clip_25_2ch"], "startFrame": 0, "endFrame": 225, "recordFrame": 225},
+        ])
+
+        def frac_silences(audio_items: List[Dict[str, Any]], tl_fps: float) -> Dict[str, List[Dict[str, float]]]:
+            out: Dict[str, List[Dict[str, float]]] = {}
+            for item in audio_items:
+                if item["track_index"] != 1:
+                    continue
+                sils = []
+                t = 0.037
+                max_sec = (item["end_frame"] - item["start_frame"]) / tl_fps - 0.3
+                k = 0
+                while t + 0.25 < max_sec and k < 60:
+                    snd = 0.073 + (k % 7) * 0.031
+                    sil = 0.041 + (k % 5) * 0.029
+                    sils.append({"start": t + snd, "end": t + snd + sil})
+                    t += snd + sil
+                    k += 1
+                out[item["id"]] = sils
+            return out
+
+        for keep_sil, suffix in [(False, "frac_cut"), (True, "frac_keep")]:
+            proj.SetCurrentTimeline(live_tl_frac)
+            res_live_f, pd_live_f = run_hushcut_pipeline(
+                resolve, proj, live_tl_frac, frac_silences, keep_silence=keep_sil,
+                new_timeline_prefix=f"_hc_e2e_{suffix}",
+            )
+            audit_live_f = strict_audit_timeline(res_live_f, pd_live_f, keep_silence=keep_sil)
+            assert not audit_live_f["errors"], f"Live fractional audit errors ({suffix}): {audit_live_f['errors']}"
+
+            mock_proj.SetCurrentTimeline(mock_tl_frac)
+            res_mock_f, pd_mock_f = run_hushcut_pipeline(
+                mock_resolve, mock_proj, mock_tl_frac, frac_silences, keep_silence=keep_sil,
+                new_timeline_prefix=f"_hc_e2e_{suffix}",
+            )
+            audit_mock_f = strict_audit_timeline(res_mock_f, pd_mock_f, keep_silence=keep_sil)
+            assert not audit_mock_f["errors"], f"Mock fractional audit errors ({suffix}): {audit_mock_f['errors']}"
+
+            assert snapshot_for_parity(res_live_f) == snapshot_for_parity(res_mock_f), f"1:1 Parity mismatch ({suffix})!"
+            print(f"  PASS ({suffix}): V={audit_live_f['total_v']}, A={audit_live_f['total_a']}, 1:1 parity with MockResolve verified!")
+
         print("\nALL LIVE DAVINCI E2E PARITY TESTS PASSED!")
 
     except Exception:

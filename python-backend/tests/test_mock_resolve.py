@@ -172,6 +172,18 @@ class TestMockResolveParity(unittest.TestCase):
         self.assertEqual(ar[0].GetLeftOffset(True), 125.0)
         self.assertEqual(len(vr[0].GetLinkedItems()), 1)
 
+    def test_probe_overlap_preserves_prior_clip_and_trims_incoming_left(self) -> None:
+        tl = self.mp.CreateEmptyTimeline("probe_overlap")
+        self.proj.SetCurrentTimeline(tl)
+        self.mp.AppendToTimeline([
+            {"mediaPoolItem": self.mpi_25, "startFrame": 10, "endFrame": 35, "recordFrame": 0, "mediaType": 2, "trackIndex": 1},
+            {"mediaPoolItem": self.mpi_25, "startFrame": 50, "endFrame": 60, "recordFrame": 24, "mediaType": 2, "trackIndex": 1},
+        ])
+        items = tl.GetItemListInTrack("audio", 1)
+        self.assertEqual(len(items), 2)
+        self.assertEqual((items[0].GetStart(True), items[0].GetEnd(True), items[0].GetDuration(True), items[0].GetLeftOffset(True)), (0.0, 25.0, 25.0, 10.0))
+        self.assertEqual((items[1].GetStart(True), items[1].GetEnd(True), items[1].GetDuration(True), items[1].GetLeftOffset(True)), (25.0, 34.0, 9.0, 51.0))
+
 
 if __name__ == "__main__":
     unittest.main()
