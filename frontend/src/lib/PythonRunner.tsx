@@ -120,7 +120,7 @@ export async function prepareProjectDataWithEdits(
             clipStartSeconds,
             clipEndSeconds,
             regionModifications[clipId]
-          );
+          ).filter((s) => !s.isIgnored);
         allClipSilencesMapForGo[clipId] = silencePeriodsForGo;
       } catch (err) {
         console.error(
@@ -206,6 +206,7 @@ export async function prepareProjectDataWithEdits(
 
       const mapped: SilencePeriod[] = [];
       for (const s of processed) {
+        if (s.isIgnored) continue;
         const clampedStart = Math.max(0, s.start + shift);
         const clampedEnd = Math.min(groupDurationSeconds, s.end + shift);
         if (clampedEnd > clampedStart + 1e-4) {
@@ -222,7 +223,7 @@ export async function prepareProjectDataWithEdits(
       0,
       groupDurationSeconds,
       groupMods
-    );
+    ).filter((s) => !s.isIgnored);
 
     // Map group silences back into each active constituent item's source time domain
     for (const it of activeGroupItems) {

@@ -281,6 +281,7 @@ export function useSilenceData(
             // Map from constituent source time domain to group timeline time domain:
             const mapped: SilencePeriod[] = [];
             for (const s of processed) {
+              if (s.isIgnored) continue;
               const sStart = s.start + shift;
               const sEnd = s.end + shift;
               const clampedStart = Math.max(0, sStart);

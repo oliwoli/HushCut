@@ -1,4 +1,4 @@
-import { AudioWaveformIcon, ChevronLeftIcon, ChevronRightIcon, FastForwardIcon, LoaderCircleIcon, PauseIcon, PlayIcon, RedoDotIcon, RotateCcwIcon, SkipForwardIcon } from "lucide-react";
+import { AudioWaveformIcon, ChevronLeftIcon, ChevronRightIcon, EyeIcon, EyeOffIcon, FastForwardIcon, LoaderCircleIcon, PauseIcon, PlayIcon, RedoDotIcon, RotateCcwIcon, SkipForwardIcon } from "lucide-react";
 import React, { useRef, useEffect, useState, useCallback, useMemo, memo } from "react";
 import { createPortal } from "react-dom";
 import { useDebounce } from "use-debounce";
@@ -202,10 +202,13 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
 
 
   const { silenceData } = useSilenceData(activeClip, projectFrameRate || null);
+  const activeSilences = useMemo(
+    () => (silenceData ?? []).filter((s) => !s.isIgnored),
+    [silenceData]
+  );
   const totalSilenceDuration = useMemo(() => {
-    if (!silenceData) return 0;
-    return silenceData.reduce((acc, curr) => acc + (curr.end - curr.start), 0);
-  }, [silenceData]);
+    return activeSilences.reduce((acc, curr) => acc + (curr.end - curr.start), 0);
+  }, [activeSilences]);
 
   const clipOriginalStartSeconds =
     activeClip.sourceStartFrame / projectFrameRate;
@@ -435,10 +438,10 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
     };
   }, [isPlaying, isLoading, activeClip, cancelScheduledDavinciSync]);
 
-  const silenceDataRef = useRef(silenceData);
+  const activeSilencesRef = useRef(activeSilences);
   useEffect(() => {
-    silenceDataRef.current = silenceData;
-  }, [silenceData]);
+    activeSilencesRef.current = activeSilences;
+  }, [activeSilences]);
   const [zoomTrigger, setZoomTrigger] = useState(0);
   const [debouncedZoomTrigger] = useDebounce(zoomTrigger, 150); // adjust delay as needed
 
@@ -453,11 +456,11 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
 
   useEffect(() => {
     chunkedPlayerRef.current?.setSilenceConfig(
-      silenceData,
+      activeSilences,
       clipOriginalStartSeconds,
       skipRegionsEnabled
     );
-  }, [silenceData, clipOriginalStartSeconds, skipRegionsEnabled]);
+  }, [activeSilences, clipOriginalStartSeconds, skipRegionsEnabled]);
 
   const currentProjectFrameRate = projectFrameRate || 30;
 
@@ -556,7 +559,7 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
 
     const chunkedPlayer = new ChunkedWebAudioPlayer({ duration: peakData.duration });
     chunkedPlayer.setSilenceConfig(
-      silenceDataRef.current,
+      activeSilencesRef.current,
       clipOriginalStartSecondsRef.current,
       skipRegionsEnabledRef.current
     );
@@ -1259,7 +1262,10 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
   const [regionContextMenu, setRegionContextMenu] = useState<{
     x: number;
     y: number;
+    isIgnored: boolean;
+    isModified: boolean;
     modificationIds: string[];
+    centerTimes: number[];
   } | null>(null);
 
   useEffect(() => {
@@ -1277,6 +1283,18 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
       window.removeEventListener("keydown", handleKeyDownClose);
     };
   }, [regionContextMenu]);
+
+  const handleToggleIgnoreRegion = useCallback(() => {
+    if (!regionContextMenu || !activeClip?.id) return;
+    useClipStore
+      .getState()
+      .setRegionsIgnored(
+        activeClip.id,
+        regionContextMenu.centerTimes,
+        !regionContextMenu.isIgnored
+      );
+    setRegionContextMenu(null);
+  }, [regionContextMenu, activeClip?.id]);
 
   const handleResetModifiedRegion = useCallback(() => {
     if (!regionContextMenu || !activeClip?.id) return;
@@ -1331,68 +1349,26 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
             const finalEnd = Math.min(duration, regionEndRelativeToWaveform);
 
             if (finalStart < finalEnd) {
-              let activeCursorOverride = false;
-
-    const endPointerInteraction = () => {
-      if (isScrubbingPlayheadRef.current) {
-        isScrubbingPlayheadRef.current = false;
-        waveformContainerRef.current?.classList.remove("is-scrubbing-playhead");
-      }
-      if (activeCursorOverride) {
-        activeCursorOverride = false;
-        if (
-          document.body.style.cursor === "w-resize" ||
-          document.body.style.cursor === "e-resize"
-        ) {
-          document.body.style.cursor = "";
-        }
-      }
-      document.removeEventListener("pointerup", endPointerInteraction);
-      document.removeEventListener("pointercancel", endPointerInteraction);
-    };
-
-    const handleWrapperPointerDown = (event: PointerEvent) => {
-      if (event.button !== 0 && event.button !== 1) return;
-
-      const handleEl = event
-        .composedPath()
-        .find(
-          (node): node is HTMLElement =>
-            node instanceof HTMLElement &&
-            (node.getAttribute("part") || "").includes("region-handle")
-        );
-
-      if (handleEl && event.button === 0) {
-        const part = handleEl.getAttribute("part") || "";
-        document.body.style.cursor = part.includes("region-handle-left")
-          ? "w-resize"
-          : "e-resize";
-        activeCursorOverride = true;
-      } else {
-        isScrubbingPlayheadRef.current = true;
-        waveformContainerRef.current?.classList.add("is-scrubbing-playhead");
-      }
-
-      document.addEventListener("pointerup", endPointerInteraction);
-      document.addEventListener("pointercancel", endPointerInteraction);
-    };
-
-    try {
+              try {
                 const isModified = Boolean(period.isModified);
+                const isIgnored = Boolean(period.isIgnored);
                 const baseRegionId = `silence-marker_${index}_${period.start}-${period.end}`;
-                const regionId = isModified
-                  ? `${baseRegionId} region-modified`
-                  : baseRegionId;
+                const regionIdParts = [baseRegionId];
+                if (isModified) regionIdParts.push("region-modified");
+                if (isIgnored) regionIdParts.push("region-ignored");
+                const regionId = regionIdParts.join(" ");
 
                 const region = regionsPluginRef.current!.addRegion({
                   id: regionId,
                   start: finalStart,
                   end: finalEnd,
-                  color: isModified
-                    ? "rgba(139, 92, 246, 0.25)"
-                    : "rgba(250, 7, 2, 0.15)",
+                  color: isIgnored
+                    ? "rgba(113, 113, 122, 0.08)"
+                    : isModified
+                      ? "rgba(139, 92, 246, 0.25)"
+                      : "rgba(250, 7, 2, 0.15)",
                   drag: false,
-                  resize: true,
+                  resize: !isIgnored,
                   minLength: 0.01,
                 });
 
@@ -1424,99 +1400,107 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
                     { capture: false }
                   );
 
-                  if (
-                    isModified &&
-                    period.modificationIds &&
-                    period.modificationIds.length > 0
-                  ) {
-                    el.addEventListener("contextmenu", (e: MouseEvent) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setRegionContextMenu({
-                        x: e.clientX,
-                        y: e.clientY,
-                        modificationIds: period.modificationIds || [],
-                      });
+                  el.addEventListener("contextmenu", (e: MouseEvent) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const fallbackCenter =
+                      ((period.rawStart ?? period.start) +
+                        (period.rawEnd ?? period.end)) /
+                      2;
+                    const centerTimes =
+                      period.constituentCenterTimes &&
+                      period.constituentCenterTimes.length > 0
+                        ? period.constituentCenterTimes
+                        : [fallbackCenter];
+                    setRegionContextMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      isIgnored,
+                      isModified,
+                      modificationIds: period.modificationIds || [],
+                      centerTimes,
                     });
-                  }
+                  });
                 }
 
-                const setHandlesVisible = (visible: boolean) => {
-                  if (visible && isScrubbingPlayheadRef.current) return;
-                  if (!region.element) return;
-                  const handles = region.element.querySelectorAll(
-                    '[part*="region-handle"]'
-                  );
-                  handles.forEach((h) => {
-                    const currentPart = h.getAttribute("part") || "";
-                    const tokens = currentPart.split(/\s+/).filter(Boolean);
-                    const hasToken = tokens.includes("region-handle-visible");
-                    if (visible && !hasToken) {
-                      h.setAttribute(
-                        "part",
-                        [...tokens, "region-handle-visible"].join(" ")
-                      );
-                    } else if (!visible && hasToken) {
-                      h.setAttribute(
-                        "part",
-                        tokens
-                          .filter((t) => t !== "region-handle-visible")
-                          .join(" ")
-                      );
+                if (!isIgnored) {
+                  const setHandlesVisible = (visible: boolean) => {
+                    if (visible && isScrubbingPlayheadRef.current) return;
+                    if (!region.element) return;
+                    const handles = region.element.querySelectorAll(
+                      '[part*="region-handle"]'
+                    );
+                    handles.forEach((h) => {
+                      const currentPart = h.getAttribute("part") || "";
+                      const tokens = currentPart.split(/\s+/).filter(Boolean);
+                      const hasToken = tokens.includes("region-handle-visible");
+                      if (visible && !hasToken) {
+                        h.setAttribute(
+                          "part",
+                          [...tokens, "region-handle-visible"].join(" ")
+                        );
+                      } else if (!visible && hasToken) {
+                        h.setAttribute(
+                          "part",
+                          tokens
+                            .filter((t) => t !== "region-handle-visible")
+                            .join(" ")
+                        );
+                      }
+                    });
+                  };
+
+                  region.on("over", () => setHandlesVisible(true));
+                  region.on("leave", () => setHandlesVisible(false));
+
+                  region.on("update-end", (side?: "start" | "end") => {
+                    if (!activeClip?.id) return;
+
+                    region.setOptions({
+                      color: "rgba(139, 92, 246, 0.25)",
+                      id: `${baseRegionId} region-modified`,
+                    });
+
+                    const fallbackCenter =
+                      ((period.rawStart ?? period.start) +
+                        (period.rawEnd ?? period.end)) /
+                      2;
+
+                    const newSourceStart =
+                      region.start + clipOriginalStartSecondsRef.current;
+                    const baseStart = period.baseStart ?? period.start;
+                    const deltaStart = newSourceStart - baseStart;
+
+                    const newSourceEnd =
+                      region.end + clipOriginalStartSecondsRef.current;
+                    const baseEnd = period.baseEnd ?? period.end;
+                    const deltaEnd = newSourceEnd - baseEnd;
+
+                    const startChanged = Math.abs(deltaStart) > 0.005;
+                    const endChanged = Math.abs(deltaEnd) > 0.005;
+
+                    if (side === "start" || (!side && startChanged)) {
+                      const centerTime = period.startCenterTime ?? fallbackCenter;
+                      useClipStore
+                        .getState()
+                        .upsertRegionModification(activeClip.id, {
+                          id: period.startModId,
+                          centerTime,
+                          deltaStart,
+                        });
+                    }
+                    if (side === "end" || (!side && endChanged)) {
+                      const centerTime = period.endCenterTime ?? fallbackCenter;
+                      useClipStore
+                        .getState()
+                        .upsertRegionModification(activeClip.id, {
+                          id: period.endModId,
+                          centerTime,
+                          deltaEnd,
+                        });
                     }
                   });
-                };
-
-                region.on("over", () => setHandlesVisible(true));
-                region.on("leave", () => setHandlesVisible(false));
-
-                region.on("update-end", (side?: "start" | "end") => {
-                  if (!activeClip?.id) return;
-
-                  region.setOptions({
-                    color: "rgba(139, 92, 246, 0.25)",
-                    id: `${baseRegionId} region-modified`,
-                  });
-
-                  const fallbackCenter =
-                    ((period.rawStart ?? period.start) +
-                      (period.rawEnd ?? period.end)) /
-                    2;
-
-                  const newSourceStart =
-                    region.start + clipOriginalStartSecondsRef.current;
-                  const baseStart = period.baseStart ?? period.start;
-                  const deltaStart = newSourceStart - baseStart;
-
-                  const newSourceEnd =
-                    region.end + clipOriginalStartSecondsRef.current;
-                  const baseEnd = period.baseEnd ?? period.end;
-                  const deltaEnd = newSourceEnd - baseEnd;
-
-                  const startChanged = Math.abs(deltaStart) > 0.005;
-                  const endChanged = Math.abs(deltaEnd) > 0.005;
-
-                  if (side === "start" || (!side && startChanged)) {
-                    const centerTime = period.startCenterTime ?? fallbackCenter;
-                    useClipStore
-                      .getState()
-                      .upsertRegionModification(activeClip.id, {
-                        id: period.startModId,
-                        centerTime,
-                        deltaStart,
-                      });
-                  }
-                  if (side === "end" || (!side && endChanged)) {
-                    const centerTime = period.endCenterTime ?? fallbackCenter;
-                    useClipStore
-                      .getState()
-                      .upsertRegionModification(activeClip.id, {
-                        id: period.endModId,
-                        centerTime,
-                        deltaEnd,
-                      });
-                  }
-                });
+                }
               } catch (e) {
                 console.warn(`Failed to add region: ${(e as Error).message}`);
               }
@@ -1589,17 +1573,16 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
   }, [isLoading]);
 
   const getSilencePoints = useCallback(() => {
-    if (!silenceData) return [];
     const points: number[] = [];
-    silenceData.forEach(period => {
+    activeSilences.forEach(period => {
       points.push(period.start - clipOriginalStartSecondsRef.current);
       points.push(period.end - clipOriginalStartSecondsRef.current);
     });
     return points.sort((a, b) => a - b);
-  }, [silenceData]);
+  }, [activeSilences]);
 
   const handleJumpToPreviousSilencePoint = useCallback(() => {
-    if (!wavesurferRef.current || !silenceData || silenceData.length === 0) return;
+    if (!wavesurferRef.current || activeSilences.length === 0) return;
 
     const currentTime = wavesurferRef.current.getCurrentTime();
     const points = getSilencePoints();
@@ -1617,10 +1600,10 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
     syncCurrentTime(targetTime);
     wavesurferRef.current.setTime(targetTime);
     scheduleDavinciPlayheadSync(targetTime);
-  }, [silenceData, getSilencePoints, syncCurrentTime, scheduleDavinciPlayheadSync]);
+  }, [activeSilences, getSilencePoints, syncCurrentTime, scheduleDavinciPlayheadSync]);
 
   const handleJumpToNextSilencePoint = useCallback(() => {
-    if (!wavesurferRef.current || !silenceData || silenceData.length === 0) return;
+    if (!wavesurferRef.current || activeSilences.length === 0) return;
 
     const currentTime = wavesurferRef.current.getCurrentTime();
     const points = getSilencePoints();
@@ -1638,7 +1621,7 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
     syncCurrentTime(targetTime);
     wavesurferRef.current.setTime(targetTime);
     scheduleDavinciPlayheadSync(targetTime);
-  }, [silenceData, getSilencePoints, syncCurrentTime, scheduleDavinciPlayheadSync]);
+  }, [activeSilences, getSilencePoints, syncCurrentTime, scheduleDavinciPlayheadSync]);
 
   usePlaybackControls({
     wavesurfer: wavesurferRef.current,
@@ -1809,7 +1792,7 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
           <div className="flex justify-end pr-2 sm:pr-2 w-full gap-2 font-mono text-sm items-center">
             <div className="flex justify-end pr-0 w-full gap-2 font-mono text-sm items-center">
               <div className="flex items-center gap-1 text-sm">
-                {silenceData && silenceData.length > 0 && (
+                {activeSilences.length > 0 && (
                   <button
                     onClick={handleJumpToPreviousSilencePoint}
                     className="text-gray-500 hover:text-zinc-300"
@@ -1819,7 +1802,7 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
                   </button>
                 )}
                 <AudioWaveformIcon className="text-gray-500 w-5 h-5" />
-                {silenceData && silenceData.length > 0 && (
+                {activeSilences.length > 0 && (
                   <button
                     onClick={handleJumpToNextSilencePoint}
                     className="text-gray-500 hover:text-zinc-300"
@@ -1829,7 +1812,7 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
                   </button>
                 )}
               </div>
-              <span>{silenceData?.length}</span>
+              <span>{silenceData ? activeSilences.length : undefined}</span>
               <span className="text-gray-600 invisible sm:visible">|</span>
               <span className="hidden sm:flex space-x-0 gap-1">
                 {formatDuration(totalSilenceDuration).map((part, index) => (
@@ -1850,7 +1833,7 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
           <div
             style={{
               position: "fixed",
-              top: Math.min(regionContextMenu.y, window.innerHeight - 52),
+              top: Math.min(regionContextMenu.y, window.innerHeight - 84),
               left: Math.min(regionContextMenu.x, window.innerWidth - 190),
             }}
             onMouseDown={(e) => e.stopPropagation()}
@@ -1858,12 +1841,32 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
           >
             <button
               type="button"
-              onClick={handleResetModifiedRegion}
+              onClick={handleToggleIgnoreRegion}
               className="hover:bg-accent hover:text-accent-foreground relative flex w-full cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-xs outline-hidden select-none"
             >
-              <RotateCcwIcon className="h-3 w-3 text-violet-400" />
-              <span>Reset Region</span>
+              {regionContextMenu.isIgnored ? (
+                <>
+                  <EyeIcon className="h-3 w-3 text-teal-400" />
+                  <span>Restore Silence</span>
+                </>
+              ) : (
+                <>
+                  <EyeOffIcon className="h-3 w-3 text-zinc-400" />
+                  <span>Ignore Silence</span>
+                </>
+              )}
             </button>
+            {regionContextMenu.isModified &&
+              regionContextMenu.modificationIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleResetModifiedRegion}
+                  className="hover:bg-accent hover:text-accent-foreground relative flex w-full cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-xs outline-hidden select-none"
+                >
+                  <RotateCcwIcon className="h-3 w-3 text-violet-400" />
+                  <span>Reset Region</span>
+                </button>
+              )}
           </div>,
           document.body
         )}

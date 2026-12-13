@@ -285,4 +285,54 @@ const rawSilences = [
   console.log("✓ ClipStore region modification upsert, per-region reset, and global reset work properly");
 }
 
+// 6. Ignore / Restore Silence behavior (setRegionsIgnored + merge separation)
+{
+  const store = useClipStore.getState();
+  store.resetAllParametersToDefault("clip_ignore");
+
+  // Ignore an unmodified merged pair (1.0-2.2 and 2.35-3.1, centers 1.6 and 2.725)
+  store.setRegionsIgnored("clip_ignore", [1.6, 2.725], true);
+  assert.strictEqual(useClipStore.getState().getRegionModifications("clip_ignore").length, 2);
+
+  const mergedIgnored = postProcessSilencesWithModifications(
+    rawSilences,
+    {
+      minSilenceDurationSeconds: 0.25,
+      paddingLeftSeconds: 0.05,
+      paddingRightSeconds: 0.05,
+      minContent: 0.3,
+    },
+    0,
+    10,
+    useClipStore.getState().getRegionModifications("clip_ignore")
+  );
+
+  // Adjacent active region (0.02-0.4) must not merge with ignored region (1.0-2.2) even if content < minContent,
+  // while the two ignored regions (1.6 and 2.725) merge into one ghost period with both constituentCenterTimes.
+  const ignoredPeriods = mergedIgnored.filter((p) => p.isIgnored);
+  assert.strictEqual(ignoredPeriods.length, 1);
+  assert.deepStrictEqual(ignoredPeriods[0].constituentCenterTimes, [1.6, 2.725]);
+
+  // Restoring unmodified ignored regions prunes their RegionModification entries cleanly
+  store.setRegionsIgnored("clip_ignore", [1.6, 2.725], false);
+  assert.strictEqual(useClipStore.getState().getRegionModifications("clip_ignore").length, 0);
+
+  // Ignoring then restoring a modified region preserves its edge delta
+  store.upsertRegionModification("clip_ignore", {
+    id: "mod_edge",
+    centerTime: 7.75,
+    deltaStart: -0.2,
+  });
+  store.setRegionsIgnored("clip_ignore", [7.75], true);
+  assert.strictEqual(useClipStore.getState().getRegionModifications("clip_ignore")[0].ignored, true);
+  store.setRegionsIgnored("clip_ignore", [7.75], false);
+  const restored = useClipStore.getState().getRegionModifications("clip_ignore");
+  assert.strictEqual(restored.length, 1);
+  assert.strictEqual(restored[0].deltaStart, -0.2);
+  assert.strictEqual(Boolean(restored[0].ignored), false);
+
+  store.resetAllParametersToDefault("clip_ignore");
+  console.log("✓ Ignore / Restore silence preserves deltas, separates merged regions, and prunes unmodified entries");
+}
+
 console.log("All regionModifications unit tests passed successfully!");

@@ -123,8 +123,9 @@ export interface ClipStore {
   getRegionModifications: (clipId: string) => RegionModification[];
   upsertRegionModification: (
     clipId: string,
-    mod: { id?: string; centerTime: number; deltaStart?: number; deltaEnd?: number }
+    mod: { id?: string; centerTime: number; deltaStart?: number; deltaEnd?: number; ignored?: boolean }
   ) => void;
+  setRegionsIgnored: (clipId: string, centerTimes: number[], ignored: boolean) => void;
   removeRegionModifications: (clipId: string, modIds: string[]) => void;
   clearRegionModifications: (clipId: string) => void;
 }
@@ -407,7 +408,9 @@ export const useClipStore = create<ClipStore>((set, get) => ({
         const prev = existingList[targetIdx];
         const nextDeltaStart = mod.deltaStart !== undefined ? mod.deltaStart : prev.deltaStart;
         const nextDeltaEnd = mod.deltaEnd !== undefined ? mod.deltaEnd : prev.deltaEnd;
+        const nextIgnored = mod.ignored !== undefined ? mod.ignored : Boolean(prev.ignored);
         if (
+          !nextIgnored &&
           Math.abs(nextDeltaStart) <= MODIFICATION_DELTA_EPSILON &&
           Math.abs(nextDeltaEnd) <= MODIFICATION_DELTA_EPSILON
         ) {
@@ -418,12 +421,15 @@ export const useClipStore = create<ClipStore>((set, get) => ({
             centerTime: mod.centerTime,
             deltaStart: Math.round(nextDeltaStart * 10000) / 10000,
             deltaEnd: Math.round(nextDeltaEnd * 10000) / 10000,
+            ...(nextIgnored ? { ignored: true } : { ignored: false }),
           };
         }
       } else {
         const nextDeltaStart = mod.deltaStart ?? 0;
         const nextDeltaEnd = mod.deltaEnd ?? 0;
+        const nextIgnored = Boolean(mod.ignored);
         if (
+          nextIgnored ||
           Math.abs(nextDeltaStart) > MODIFICATION_DELTA_EPSILON ||
           Math.abs(nextDeltaEnd) > MODIFICATION_DELTA_EPSILON
         ) {
@@ -432,6 +438,56 @@ export const useClipStore = create<ClipStore>((set, get) => ({
             centerTime: mod.centerTime,
             deltaStart: Math.round(nextDeltaStart * 10000) / 10000,
             deltaEnd: Math.round(nextDeltaEnd * 10000) / 10000,
+            ...(nextIgnored ? { ignored: true } : {}),
+          });
+        }
+      }
+
+      const newMods = { ...state.regionModifications };
+      if (existingList.length === 0) {
+        delete newMods[clipId];
+      } else {
+        newMods[clipId] = existingList;
+      }
+      return { regionModifications: newMods };
+    });
+  },
+
+  setRegionsIgnored: (clipId, centerTimes, ignored) => {
+    if (!centerTimes || centerTimes.length === 0) return;
+    set((state) => {
+      const existingList = [...(state.regionModifications[clipId] ?? [])];
+
+      for (const centerTime of centerTimes) {
+        let targetIdx = -1;
+        let bestDist = Infinity;
+        for (let i = 0; i < existingList.length; i++) {
+          const dist = Math.abs(existingList[i].centerTime - centerTime);
+          if (dist <= REGION_MODIFICATION_EPSILON_SECONDS && dist < bestDist) {
+            bestDist = dist;
+            targetIdx = i;
+          }
+        }
+
+        if (targetIdx !== -1) {
+          const prev = existingList[targetIdx];
+          if (ignored) {
+            existingList[targetIdx] = { ...prev, ignored: true };
+          } else if (
+            Math.abs(prev.deltaStart) <= MODIFICATION_DELTA_EPSILON &&
+            Math.abs(prev.deltaEnd) <= MODIFICATION_DELTA_EPSILON
+          ) {
+            existingList.splice(targetIdx, 1);
+          } else {
+            existingList[targetIdx] = { ...prev, ignored: false };
+          }
+        } else if (ignored) {
+          existingList.push({
+            id: `mod_${Math.round(centerTime * 1000)}_${Math.random().toString(36).slice(2, 7)}`,
+            centerTime,
+            deltaStart: 0,
+            deltaEnd: 0,
+            ignored: true,
           });
         }
       }

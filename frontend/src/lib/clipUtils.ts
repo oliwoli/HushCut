@@ -407,6 +407,7 @@ export function postProcessSilencesWithModifications(
     const deltaEnd = mod ? mod.deltaEnd : 0;
     const startMod = Boolean(mod && Math.abs(mod.deltaStart) > MODIFICATION_DELTA_EPSILON);
     const endMod = Boolean(mod && Math.abs(mod.deltaEnd) > MODIFICATION_DELTA_EPSILON);
+    const isIgnored = Boolean(mod?.ignored);
 
     // Base padded boundaries (matches Go's DetectSilences padding logic)
     const baseStart = raw.start > clipStartSeconds + epsilon ? raw.start + paddingLeftSeconds : raw.start;
@@ -431,7 +432,9 @@ export function postProcessSilencesWithModifications(
         startModified: startMod,
         endModified: endMod,
         isModified: startMod || endMod,
-        modificationIds: mod && (startMod || endMod) ? [mod.id] : [],
+        isIgnored,
+        constituentCenterTimes: [centerTime],
+        modificationIds: mod && (startMod || endMod || isIgnored) ? [mod.id] : [],
       });
     }
   }
@@ -466,8 +469,9 @@ export function postProcessSilencesWithModifications(
   for (let i = 1; i < preliminary.length; i++) {
     const next = preliminary[i];
     const contentDuration = next.start - current.end;
-    if (contentDuration < minContent) {
+    if (contentDuration < minContent && Boolean(current.isIgnored) === Boolean(next.isIgnored)) {
       // Merging `current` with `next`:
+      // - Ignored regions stay separate from active regions.
       // - The span expands to cover both regions: Math.min(start) to Math.max(end).
       // - If either region was modified, the merged region inherits isModified = true and all modification IDs.
       const inheritedStartMod = Boolean(
@@ -490,6 +494,14 @@ export function postProcessSilencesWithModifications(
         }
       }
 
+      const centerTimes: number[] = [];
+      for (const ct of current.constituentCenterTimes ?? []) {
+        if (!centerTimes.includes(ct)) centerTimes.push(ct);
+      }
+      for (const ct of next.constituentCenterTimes ?? []) {
+        if (!centerTimes.includes(ct)) centerTimes.push(ct);
+      }
+
       current = {
         start: Math.min(current.start, next.start),
         end: Math.max(current.end, next.end),
@@ -504,6 +516,8 @@ export function postProcessSilencesWithModifications(
         startModified: inheritedStartMod,
         endModified: inheritedEndMod,
         isModified: inheritedIsMod,
+        isIgnored: Boolean(current.isIgnored),
+        constituentCenterTimes: centerTimes,
         modificationIds: modIds,
       };
     } else {

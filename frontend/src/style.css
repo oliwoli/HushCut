@@ -188,6 +188,13 @@ body {
   border-color: rgb(139, 92, 246) !important;
 }
 
+/* ignored silence region (ghost) */
+::part(region-ignored) {
+  border: 1px dashed rgba(161, 161, 170, 0.35) !important;
+  border-top: none !important;
+  border-bottom: none !important;
+}
+
 /* region resize handles (visible only on hover) */
 ::part(region-handle) {
   opacity: 0;
@@ -250,6 +257,10 @@ body {
 
 .performance-mode ::part(region-modified) {
   background-color: rgba(139, 92, 246, 0.3) !important;
+}
+
+.performance-mode ::part(region-ignored) {
+  background-color: rgba(113, 113, 122, 0.06) !important;
 }
 
 * {

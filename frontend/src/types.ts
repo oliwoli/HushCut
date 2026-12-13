@@ -13,6 +13,8 @@ export interface SilencePeriod {
   startModified?: boolean;
   endModified?: boolean;
   isModified?: boolean;
+  isIgnored?: boolean;
+  constituentCenterTimes?: number[];
   modificationIds?: string[];
 }
 
@@ -21,6 +23,7 @@ export interface RegionModification {
   centerTime: number;
   deltaStart: number;
   deltaEnd: number;
+  ignored?: boolean;
 }
 
 export interface ActiveClip {
