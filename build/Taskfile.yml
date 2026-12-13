@@ -278,6 +278,28 @@ tasks:
     cmds:
       - '"./{{.BIN_DIR}}/{{.APP_NAME}}-server{{exeExt}}"'
 
+  build:python:
+    summary: Builds the standalone Python backend binary with PyInstaller
+    dir: python-backend
+    status:
+      - '[ "${HUSHCUT_PYINSTALLER_CACHED:-0}" = "1" ] && (test -f dist/python_backend/python_backend || test -f dist/python_backend/python_backend.exe)'
+    sources:
+      - pyproject.toml
+      - .python-version
+      - python_backend.spec
+      - python_backend.exe.manifest
+      - src/HushCut.py
+    generates:
+      - dist/python_backend/python_backend
+      - dist/python_backend/python_backend.exe
+    cmds:
+      - |
+        if [ "${HUSHCUT_PYINSTALLER_CACHED:-0}" = "1" ] && (test -f dist/python_backend/python_backend || test -f dist/python_backend/python_backend.exe); then
+          echo "Using cached PyInstaller backend"
+          exit 0
+        fi
+        uv run pyinstaller --noconfirm --clean --distpath dist python_backend.spec
+
   build:docker:
     summary: Builds a Docker image for server mode deployment
     desc: |

@@ -50,6 +50,7 @@ VIAddVersionKey "ProductName"     "${INFO_PRODUCTNAME}"
 ManifestDPIAware true
 
 !include "MUI.nsh"
+!include "LogicLib.nsh"
 
 !define MUI_ICON "..\icon.ico"
 !define MUI_UNICON "..\icon.ico"
@@ -98,9 +99,26 @@ Section
 
     SetOutPath $INSTDIR
 
+    nsExec::ExecToLog 'taskkill /F /IM ${PRODUCT_EXECUTABLE} /T'
+    Pop $0
+    nsExec::ExecToLog 'taskkill /F /IM python_backend.exe /T'
+    Pop $1
+    ${If} $0 == 0
+    ${OrIf} $1 == 0
+        Sleep 500
+    ${EndIf}
+    Delete "$INSTDIR\python_backend.exe"
+    RMDir /r "$INSTDIR\python_backend"
+
     !insertmacro wails.files
 
-    File "..\..\bin\python_backend.exe"
+    !ifndef ARG_PYTHON_BACKEND_DIR
+        !define ARG_PYTHON_BACKEND_DIR "..\..\..\python-backend\dist\python_backend"
+    !endif
+    SetOutPath "$INSTDIR\python_backend"
+    File /r "${ARG_PYTHON_BACKEND_DIR}\*.*"
+    SetOutPath $INSTDIR
+
     File "..\..\bin\davinci_lua_helper.exe"
 
     ; --- Start: Copy Lua script to DaVinci Resolve path ---

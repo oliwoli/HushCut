@@ -119,6 +119,7 @@ tasks:
     summary: Packages the application into a `.app` bundle
     deps:
       - task: build
+      - task: common:build:python
     cmds:
       - task: create:app:bundle
 
@@ -126,6 +127,7 @@ tasks:
     summary: Packages darwin universal binary (arm64 + amd64)
     deps:
       - task: build:universal
+      - task: common:build:python
     cmds:
       - task: create:app:bundle
 
@@ -175,9 +177,19 @@ tasks:
       - cp "{{.BIN_DIR}}/{{.APP_NAME}}" "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/MacOS"
       - cp build/darwin/Info.plist "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents"
       - |
-        if [ -f "{{.BIN_DIR}}/python_backend" ]; then
+        rm -rf "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources/python_backend"
+        if [ -d "python-backend/dist/python_backend" ]; then
+          cp -R "python-backend/dist/python_backend" "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources/python_backend"
+          chmod +x "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources/python_backend/python_backend"
+        elif [ -d "{{.BIN_DIR}}/python_backend" ]; then
+          cp -R "{{.BIN_DIR}}/python_backend" "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources/python_backend"
+          chmod +x "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources/python_backend/python_backend"
+        elif [ -f "{{.BIN_DIR}}/python_backend" ]; then
           cp "{{.BIN_DIR}}/python_backend" "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources/python_backend"
           chmod +x "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources/python_backend"
+        elif [ -d "build/bin/python_backend" ]; then
+          cp -R "build/bin/python_backend" "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources/python_backend"
+          chmod +x "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources/python_backend/python_backend"
         elif [ -f "build/bin/python_backend" ]; then
           cp "build/bin/python_backend" "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources/python_backend"
           chmod +x "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources/python_backend"
@@ -213,13 +225,6 @@ tasks:
       - cp "{{.BIN_DIR}}/{{.APP_NAME}}" "{{.BIN_DIR}}/{{.APP_NAME}}.dev.app/Contents/MacOS"
       - cp "build/darwin/Info.dev.plist" "{{.BIN_DIR}}/{{.APP_NAME}}.dev.app/Contents/Info.plist"
       - |
-        if [ -f "{{.BIN_DIR}}/python_backend" ]; then
-          cp "{{.BIN_DIR}}/python_backend" "{{.BIN_DIR}}/{{.APP_NAME}}.dev.app/Contents/Resources/python_backend"
-          chmod +x "{{.BIN_DIR}}/{{.APP_NAME}}.dev.app/Contents/Resources/python_backend"
-        elif [ -f "build/bin/python_backend" ]; then
-          cp "build/bin/python_backend" "{{.BIN_DIR}}/{{.APP_NAME}}.dev.app/Contents/Resources/python_backend"
-          chmod +x "{{.BIN_DIR}}/{{.APP_NAME}}.dev.app/Contents/Resources/python_backend"
-        fi
         if [ -f "python-backend/src/HushCut.lua" ]; then
           cp "python-backend/src/HushCut.lua" "{{.BIN_DIR}}/{{.APP_NAME}}.dev.app/Contents/Resources/HushCut.lua"
         fi
@@ -251,3 +256,11 @@ tasks:
       - task: package
     cmds:
       - wails3 tool sign --input "{{.BIN_DIR}}/{{.APP_NAME}}.app" --notarize {{.CLI_ARGS}}
+
+  release:
+    summary: Packages, signs (inside-out with entitlements), creates DMG, notarizes, and staples
+    platforms: [darwin]
+    deps:
+      - task: package
+    cmds:
+      - ./build/darwin/sign-and-notarize.sh

@@ -17,6 +17,11 @@ tasks:
     cmds:
       - task: darwin:build
 
+  build:python:
+    summary: Builds the standalone Python backend binary
+    cmds:
+      - task: common:build:python
+
   package:
     summary: Packages a production build of the application for macOS
     cmds:

@@ -16,60 +16,37 @@ if ($LastDirComponent -eq "frontend") {
 
 Write-Host "Not a frontend context. Proceeding with Python backend build."
 
-# $PSScriptRoot is a built-in variable for the directory of the script.
 $ScriptDir = $PSScriptRoot
 $ProjectRoot = (Resolve-Path (Join-Path $ScriptDir "..\..")).Path
+$BackendDir = Join-Path $ProjectRoot "python-backend"
 
 Write-Host "Changing working directory to project root: $ProjectRoot"
 Set-Location $ProjectRoot
 
-# --- Configuration ---
-$MainFileName = "python_backend"
-$MainFilePath = "python-backend\src\HushCut.py" # Using backslashes for Windows paths
-
-# --- Build Steps ---
 try {
-    Write-Host "Activating Python virtual environment..."
-    # The activation script for PowerShell is different.
-    . ".\python-backend\venv\Scripts\Activate.ps1"
+    Write-Host "Syncing Python environment via uv..."
+    uv --directory "$BackendDir" sync --frozen
 
-    Write-Host "Installing/updating Python dependencies..."
-    pip install .\python-backend
+    Write-Host "Running PyInstaller in onedir mode..."
+    uv --directory "$BackendDir" run pyinstaller --noconfirm --clean --distpath dist python_backend.spec
 
-    Write-Host "Running PyInstaller in onefile mode..."
-    pyinstaller --onefile --name "$MainFileName" --optimize=2 `
-        --distpath "dist\python_backend" `
-        "$MainFilePath"
+    $DistBackendDir = Join-Path $BackendDir "dist\python_backend"
 
-    Write-Host "Copying PyInstaller output to Wails build directory..."
-    $TargetWailsBinFile = "build\bin\$($MainFileName).exe"
-    $TargetWailsBinDir = Split-Path $TargetWailsBinFile -Parent
-
-    # Ensure the target directory exists, similar to `mkdir -p`.
-    if (-not (Test-Path $TargetWailsBinDir)) {
-        New-Item -ItemType Directory -Path $TargetWailsBinDir -Force | Out-Null
+    foreach ($TargetDir in @("bin\python_backend", "build\bin\python_backend")) {
+        $FullTarget = Join-Path $ProjectRoot $TargetDir
+        $ParentDir = Split-Path $FullTarget -Parent
+        if (-not (Test-Path $ParentDir)) {
+            New-Item -ItemType Directory -Path $ParentDir -Force | Out-Null
+        }
+        if (Test-Path $FullTarget) {
+            Write-Host "Removing existing target: $FullTarget"
+            Remove-Item -Path $FullTarget -Recurse -Force
+        }
+        Write-Host "Copying PyInstaller output to $FullTarget..."
+        Copy-Item -Path $DistBackendDir -Destination $FullTarget -Recurse -Force
     }
-
-    # Remove old binary if it's present.
-    if (Test-Path $TargetWailsBinFile) {
-        Write-Host "Removing existing file: $TargetWailsBinFile"
-        Remove-Item $TargetWailsBinFile -Force
-    }
-    
-    # Move the new executable into place.
-    $SourceFile = "dist\python_backend\$($MainFileName).exe"
-    Move-Item -Path $SourceFile -Destination $TargetWailsBinFile -Force
-
-    # The macOS .app bundle logic is not applicable on Windows, but is kept here for reference.
-    # if ($IsMacOS) { ... }
-
-    Write-Host "Cleaning up PyInstaller temporary directories..."
-    if (Test-Path "build\$MainFileName") { Remove-Item -Path "build\$MainFileName" -Recurse -Force }
-    if (Test-Path "dist") { Remove-Item -Path "dist" -Recurse -Force }
-    if (Test-Path "$($MainFileName).spec") { Remove-Item "$($MainFileName).spec" -Force }
 
     Write-Host "Pre-build hook for Python backend completed successfully."
-
 } catch {
     Write-Error "An error occurred during the build process: $_"
     exit 1

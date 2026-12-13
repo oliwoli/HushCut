@@ -20,6 +20,7 @@ typings
 
 temp
 python-backend/build
+python-backend/dist/
 dist
 python-backend/wav_files
 
@@ -31,5 +32,3 @@ secrets/*
 !secrets/public_key.pem
 *.dmg
 .DS_Store
-
-python_backend.spec

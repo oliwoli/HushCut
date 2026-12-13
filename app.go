@@ -48,6 +48,7 @@ type App struct {
 
 	appVersion    string
 	ffmpegVersion string
+	updateMu      sync.RWMutex
 	updateInfo    *UpdateResponseV1
 
 	licenseMutex     sync.Mutex
@@ -251,46 +252,173 @@ func (a *App) ResolveBinaryPath(binaryName string) (string, error) {
 	}
 }
 
-// launch python backend and wait for POST /ready on http server endpoint
-func (a *App) LaunchPythonBackend(port int, pythonCommandPort int) error {
+type pythonBackendSpec struct {
+	Command    string
+	PrefixArgs []string
+	Dir        string
+}
+
+func isRegularFile(path string) bool {
+	if path == "" {
+		return false
+	}
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir()
+}
+
+func findPythonBackendDir(cwd, exePath string) string {
+	var starts []string
+	if cwd != "" {
+		starts = append(starts, cwd)
+	}
+	if exePath != "" {
+		starts = append(starts, filepath.Dir(exePath))
+	}
+
+	for _, start := range starts {
+		dir := start
+		for range 6 {
+			cand := filepath.Join(dir, "python-backend")
+			if isRegularFile(filepath.Join(cand, "src", "HushCut.py")) {
+				return cand
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	return ""
+}
+
+func resolvePythonBackend(resourcesPath, exePath, cwd, envOverride string) (pythonBackendSpec, error) {
+	return resolvePythonBackendForOS(runtime.GOOS, resourcesPath, exePath, cwd, envOverride)
+}
+
+func resolvePythonBackendForOS(goos, resourcesPath, exePath, cwd, envOverride string) (pythonBackendSpec, error) {
+	if envOverride != "" {
+		backendDir := findPythonBackendDir(cwd, exePath)
+		if backendDir == "" {
+			return pythonBackendSpec{}, fmt.Errorf("HUSHCUT_PYTHON is set to %q, but python-backend/src/HushCut.py could not be located", envOverride)
+		}
+		return pythonBackendSpec{
+			Command:    envOverride,
+			PrefixArgs: []string{filepath.Join(backendDir, "src", "HushCut.py")},
+			Dir:        backendDir,
+		}, nil
+	}
 
 	binName := "python_backend"
-	if runtime.GOOS == "windows" {
+	if goos == "windows" {
 		binName = "python_backend.exe"
 	}
 
-	pythonBinaryPath := filepath.Join(a.resourcesPath, binName)
+	exeDir := ""
+	if exePath != "" {
+		exeDir = filepath.Dir(exePath)
+	}
 
-	if fi, err := os.Stat(pythonBinaryPath); err != nil || fi.IsDir() {
-		// Fallbacks when running outside a packaged bundle (e.g. go run -tags server .)
-		candidates := []string{
-			filepath.Join("bin", "HushCut.dev.app", "Contents", "Resources", binName),
-			filepath.Join("bin", "HushCut.app", "Contents", "Resources", binName),
-			filepath.Join("bin", binName),
-			filepath.Join("build", "bin", binName),
-			filepath.Join(".", binName),
+	// 1. Packaged --onedir binary layout (preferred for fast startup).
+	var onedirCandidates []string
+	if resourcesPath != "" {
+		onedirCandidates = append(onedirCandidates, filepath.Join(resourcesPath, "python_backend", binName))
+	}
+	if exeDir != "" {
+		onedirCandidates = append(onedirCandidates, filepath.Join(exeDir, "python_backend", binName))
+		if goos == "darwin" {
+			onedirCandidates = append(onedirCandidates, filepath.Join(exeDir, "..", "Resources", "python_backend", binName))
 		}
-		for _, cand := range candidates {
-			if absCand, err := filepath.Abs(cand); err == nil {
-				if fi, err := os.Stat(absCand); err == nil && !fi.IsDir() {
-					pythonBinaryPath = absCand
-					log.Printf("Go app: Located Python backend fallback at '%s'", pythonBinaryPath)
-					break
-				}
+	}
+	for _, cand := range onedirCandidates {
+		if isRegularFile(cand) {
+			return pythonBackendSpec{Command: cand}, nil
+		}
+	}
+
+	// 2. Legacy packaged --onefile binary layout.
+	var onefileCandidates []string
+	if resourcesPath != "" {
+		onefileCandidates = append(onefileCandidates, filepath.Join(resourcesPath, binName))
+	}
+	if exeDir != "" {
+		onefileCandidates = append(onefileCandidates, filepath.Join(exeDir, binName))
+	}
+	for _, cand := range onefileCandidates {
+		if isRegularFile(cand) {
+			return pythonBackendSpec{Command: cand}, nil
+		}
+	}
+
+	// 3. Development mode: run python-backend/src/HushCut.py via .venv or system python.
+	if backendDir := findPythonBackendDir(cwd, exePath); backendDir != "" {
+		venvCandidates := []string{
+			filepath.Join(backendDir, ".venv", "bin", "python"),
+			filepath.Join(backendDir, ".venv", "Scripts", "python.exe"),
+		}
+		pyCmd := ""
+		for _, cand := range venvCandidates {
+			if isRegularFile(cand) {
+				pyCmd = cand
+				break
 			}
 		}
+		if pyCmd == "" {
+			if goos == "windows" {
+				pyCmd = "python"
+			} else {
+				pyCmd = "python3"
+			}
+		}
+		return pythonBackendSpec{
+			Command:    pyCmd,
+			PrefixArgs: []string{filepath.Join(backendDir, "src", "HushCut.py")},
+			Dir:        backendDir,
+		}, nil
 	}
 
-	if fi, err := os.Stat(pythonBinaryPath); err != nil || fi.IsDir() {
-		return fmt.Errorf("python backend binary not found at '%s' or fallback paths (run 'wails3 task darwin:build DEV=true' or build python_backend first)", pythonBinaryPath)
+	// 4. Repo-relative built binary fallbacks (e.g., running outside bundle without source tree).
+	relFallbacks := []string{
+		filepath.Join("python-backend", "dist", "python_backend", binName),
+		filepath.Join("bin", "HushCut.app", "Contents", "Resources", "python_backend", binName),
+		filepath.Join("bin", "python_backend", binName),
+		filepath.Join("build", "bin", "python_backend", binName),
+		filepath.Join("bin", binName),
+		filepath.Join("build", "bin", binName),
+	}
+	for _, rel := range relFallbacks {
+		cand := rel
+		if cwd != "" {
+			cand = filepath.Join(cwd, rel)
+		}
+		if absCand, err := filepath.Abs(cand); err == nil && isRegularFile(absCand) {
+			return pythonBackendSpec{Command: absCand}, nil
+		}
 	}
 
-	cmdArgs := []string{
+	return pythonBackendSpec{}, fmt.Errorf("python backend not found (checked packaged %s, dev python-backend/.venv, and fallback paths)", binName)
+}
+
+// launch python backend and wait for POST /ready on http server endpoint
+func (a *App) LaunchPythonBackend(port int, pythonCommandPort int) error {
+	exePath, _ := os.Executable()
+	cwd, _ := os.Getwd()
+
+	spec, err := resolvePythonBackend(a.resourcesPath, exePath, cwd, os.Getenv("HUSHCUT_PYTHON"))
+	if err != nil {
+		return err
+	}
+
+	cmdArgs := append(append([]string{}, spec.PrefixArgs...),
 		"--go-port", fmt.Sprintf("%d", port),
 		"--listen-on-port", fmt.Sprintf("%d", pythonCommandPort),
-	}
+	)
 
-	cmd := ExecCommand(pythonBinaryPath, cmdArgs...)
+	cmd := ExecCommand(spec.Command, cmdArgs...)
+	if spec.Dir != "" {
+		cmd.Dir = spec.Dir
+	}
+	cmd.Env = append(os.Environ(), "PYTHONUTF8=1", "PYTHONIOENCODING=utf-8")
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -309,7 +437,7 @@ func (a *App) LaunchPythonBackend(port int, pythonCommandPort int) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	log.Printf("Go app: Python backend process started (PID: %d, Path: '%s'). Waiting for its HTTP ready signal.\n", cmd.Process.Pid, pythonBinaryPath)
+	log.Printf("Go app: Python backend process started (PID: %d, Command: '%s'). Waiting for its HTTP ready signal.\n", cmd.Process.Pid, spec.Command)
 	return nil
 }
 
@@ -437,7 +565,7 @@ func (a *App) startup(ctx context.Context) {
 		log.Fatalf("Failed to create tmp folder: %v", err)
 	}
 
-	a.checkForUpdate("v" + a.appVersion)
+	go a.checkForUpdate("v" + a.appVersion)
 
 	a.installLuaScript()
 
