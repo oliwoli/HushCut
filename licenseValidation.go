@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -227,7 +228,19 @@ func (a *App) VerifyLicense(licenseKey string) (map[string]interface{}, error) {
 		return nil, fmt.Errorf("internal error creating request: %w", err)
 	}
 
-	resp, err := http.Post(verifyURL, "application/json", bytes.NewBuffer(reqBody))
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, verifyURL, bytes.NewBuffer(reqBody))
+	if err != nil {
+		return nil, fmt.Errorf("internal error creating request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("cannot connect to verification server; please check your internet connection and try again")
 	}

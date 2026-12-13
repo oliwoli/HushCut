@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -113,31 +114,34 @@ func (a *App) checkForUpdate(currentVersion string) {
 		updateURL = "http://localhost:8080/repos/oliwoli/HushCut/releases/latest"
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
-
-	var resp *http.Response
-	var err error
-
-	maxRetries := 3
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		req, reqErr := http.NewRequest("GET", updateURL, nil)
-		if reqErr != nil {
-			log.Printf("Error creating update request: %v", reqErr)
-			return
-		}
-		req.Header.Set("Accept", "application/vnd.github.v3+json")
-		req.Header.Set("User-Agent", "HushCut-App")
-
-		resp, err = client.Do(req)
-		if err == nil {
-			break
-		}
-		log.Printf("Update check attempt %d failed: %v", attempt, err)
-		time.Sleep(time.Duration(attempt) * time.Second)
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
+	client := &http.Client{Timeout: 5 * time.Second}
+	a.checkForUpdateFromURL(ctx, currentVersion, updateURL, client)
+}
+
+func (a *App) checkForUpdateFromURL(ctx context.Context, currentVersion, updateURL string, client *http.Client) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+
+	req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, updateURL, nil)
+	if reqErr != nil {
+		log.Printf("Error creating update request: %v", reqErr)
+		return
+	}
+	req.Header.Set("Accept", "application/vnd.github.v3+json")
+	req.Header.Set("User-Agent", "HushCut-App")
+
+	resp, err := client.Do(req)
 	if err != nil {
-		log.Printf("Update check ultimately failed: %v", err)
+		log.Printf("Update check failed: %v", err)
 		return
 	}
 	defer resp.Body.Close()
@@ -194,12 +198,21 @@ func (a *App) checkForUpdate(currentVersion string) {
 		},
 	}
 
+	a.updateMu.Lock()
 	a.updateInfo = &updateResp
+	a.updateMu.Unlock()
+
 	log.Printf("Update available: %+v", updateResp)
 	a.emitEvent("updateAvailable", updateResp)
 }
 
 func (a *App) GetUpdateInfo() *UpdateResponseV1 {
-	a.emitEvent("updateAvailable", a.updateInfo)
-	return a.updateInfo
+	a.updateMu.RLock()
+	info := a.updateInfo
+	a.updateMu.RUnlock()
+
+	if info != nil {
+		a.emitEvent("updateAvailable", info)
+	}
+	return info
 }
