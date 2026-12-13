@@ -304,3 +304,182 @@ func TestCalculateAndStoreEditsForTimeline_MultiTrack_PreserveSilencesAndUnlinke
 		t.Errorf("Normal mode duration should be less than original (%.2f), got %.2f", origDur, normalDur)
 	}
 }
+
+func TestCalculateAndStoreEditsForTimeline_MixedFPSMatrixAndUncutNativeScaling(t *testing.T) {
+	app := &App{}
+	sourceRates := []float64{23.976, 24.0, 25.0, 29.97, 50.0, 59.94, 60.0}
+	timelineRates := []float64{24.0, 25.0, 30.0, 60.0}
+
+	for _, tlFPS := range timelineRates {
+		for _, srcFPS := range sourceRates {
+			for _, keepSilence := range []bool{false, true} {
+				// 12 second clip starting at 2.0s into source and 100 timeline frames in
+				tlDur := 12.0 * tlFPS
+				srcOffsetInTL := 2.0 * tlFPS
+				pd := ProjectDataPayload{
+					Timeline: Timeline{
+						Name:       "Matrix",
+						FPS:        tlFPS,
+						ProjectFPS: tlFPS,
+						AudioTrackItems: []TimelineItem{
+							{
+								ID:               "cut_item",
+								Name:             "clip.mov",
+								TrackIndex:       1,
+								TrackType:        "audio",
+								StartFrame:       100.0,
+								EndFrame:         100.0 + tlDur,
+								SourceStartFrame: srcOffsetInTL,
+								SourceEndFrame:   srcOffsetInTL + tlDur,
+								SourceFPS:        srcFPS,
+							},
+							{
+								ID:               "uncut_item",
+								Name:             "uncut.mov",
+								TrackIndex:       1,
+								TrackType:        "audio",
+								StartFrame:       100.0 + tlDur,
+								EndFrame:         100.0 + 2*tlDur,
+								SourceStartFrame: srcOffsetInTL,
+								SourceEndFrame:   srcOffsetInTL + tlDur,
+								SourceFPS:        srcFPS,
+							},
+						},
+					},
+				}
+
+				// Dense 1-frame to 15-frame cuts + longer segments
+				silences := map[string][]SilencePeriod{
+					"cut_item": {
+						{Start: 2.0 + 1.0/tlFPS, End: 2.25},
+						{Start: 2.25 + 2.0/tlFPS, End: 2.60},
+						{Start: 2.60 + 3.0/tlFPS, End: 3.10},
+						{Start: 3.10 + 1.0/tlFPS, End: 4.00},
+						{Start: 5.50, End: 8.00},
+					},
+				}
+
+				res, err := app.CalculateAndStoreEditsForTimeline(pd, keepSilence, silences)
+				if err != nil {
+					t.Fatalf("tlFPS=%.3f srcFPS=%.3f keep=%v err=%v", tlFPS, srcFPS, keepSilence, err)
+				}
+
+				// Check uncut item got native FPS integer source coordinates
+				uncutEdits := res.Timeline.AudioTrackItems[1].EditInstructions
+				if len(uncutEdits) != 1 {
+					t.Fatalf("tlFPS=%.3f srcFPS=%.3f uncut len=%d", tlFPS, srcFPS, len(uncutEdits))
+				}
+				expectedUncutSrcStart := float64(round(srcOffsetInTL * (srcFPS / tlFPS)))
+				if uncutEdits[0].SourceStartFrame != expectedUncutSrcStart {
+					t.Errorf("tlFPS=%.3f srcFPS=%.3f uncut SourceStartFrame=%.2f != %.2f",
+						tlFPS, srcFPS, uncutEdits[0].SourceStartFrame, expectedUncutSrcStart)
+				}
+
+				// Check cut item invariants
+				edits := res.Timeline.AudioTrackItems[0].EditInstructions
+				if len(edits) < 4 {
+					t.Fatalf("tlFPS=%.3f srcFPS=%.3f keep=%v expected >=4 edits, got %d", tlFPS, srcFPS, keepSilence, len(edits))
+				}
+
+				clipSrcEndInt := round((srcOffsetInTL + tlDur) * (srcFPS / tlFPS))
+				isIntRatio := math.Abs(srcFPS/tlFPS-math.Round(srcFPS/tlFPS)) < 1e-6
+				for i, e := range edits {
+					for _, v := range []float64{e.StartFrame, e.EndFrame, e.SourceStartFrame, e.SourceEndFrame} {
+						if v != math.Trunc(v) {
+							t.Errorf("tlFPS=%.3f srcFPS=%.3f edit %d has non-integer frame %.6f", tlFPS, srcFPS, i, v)
+						}
+					}
+					if e.SourceEndFrame > float64(clipSrcEndInt) {
+						t.Errorf("tlFPS=%.3f srcFPS=%.3f edit %d overflows sourceEnd %.1f > %d",
+							tlFPS, srcFPS, i, e.SourceEndFrame, clipSrcEndInt)
+					}
+					eTLDur := int64(e.EndFrame - e.StartFrame)
+					eSrcDur := int64(e.SourceEndFrame - e.SourceStartFrame)
+					if eTLDur <= 0 || eSrcDur <= 0 {
+						t.Errorf("tlFPS=%.3f srcFPS=%.3f edit %d non-positive dur tl=%d src=%d", tlFPS, srcFPS, i, eTLDur, eSrcDur)
+					}
+					deliverable := deliverableTimelineDuration(eSrcDur, srcFPS, tlFPS)
+					if deliverable < eTLDur {
+						t.Errorf("tlFPS=%.3f srcFPS=%.3f edit %d deliverable=%d < tlDur=%d (Resolve would shrink clip!)",
+							tlFPS, srcFPS, i, deliverable, eTLDur)
+					}
+					if i < len(edits)-1 {
+						if edits[i+1].StartFrame != e.EndFrame {
+							t.Errorf("tlFPS=%.3f srcFPS=%.3f gap between %d and %d: %.1f vs %.1f",
+								tlFPS, srcFPS, i, i+1, e.EndFrame, edits[i+1].StartFrame)
+						}
+						if keepSilence {
+							diff := math.Abs(edits[i+1].SourceStartFrame - e.SourceEndFrame)
+							if isIntRatio && diff != 0 {
+								t.Errorf("tlFPS=%.3f srcFPS=%.3f preserve source gap (int ratio) between %d and %d: %.1f vs %.1f",
+									tlFPS, srcFPS, i, i+1, e.SourceEndFrame, edits[i+1].SourceStartFrame)
+							} else if diff > 1.0 {
+								t.Errorf("tlFPS=%.3f srcFPS=%.3f preserve source drift between %d and %d: %.1f vs %.1f",
+									tlFPS, srcFPS, i, i+1, e.SourceEndFrame, edits[i+1].SourceStartFrame)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestCreateEditsWithOptionalSilence_Dense2997To25PreserveSilenceNoOverflow(t *testing.T) {
+	// Reproduces live DaVinci E2E Scenario 2 (clip_2997_2ch.mov: 29.97fps -> 25fps, 45 dense 1-5f cuts).
+	// Previously, pushing edits[i+1].SourceStartFrame forward caused +13f cumulative drift overflowing 180.
+	sourceFPS := 29.97
+	timelineFPS := 25.0
+	clipData := ClipData{
+		StartFrame:       25.0,
+		EndFrame:         175.0,
+		SourceStartFrame: 0.0,
+		SourceEndFrame:   180.0,
+	}
+
+	var silences []SilenceInterval
+	cursor := 5.0
+	for idx := 0; idx < 45 && cursor+4.0 < 175.0; idx++ {
+		dur := float64(1 + (idx % 5))
+		if idx%2 == 1 {
+			silences = append(silences, SilenceInterval{
+				Start: cursor,
+				End:   cursor + dur,
+			})
+		}
+		cursor += dur
+	}
+
+	edits := CreateEditsWithOptionalSilence(clipData, silences, sourceFPS, timelineFPS, true)
+	if len(edits) < 40 {
+		t.Fatalf("expected >= 40 edits for dense 1-5f preserve-silence cuts, got %d", len(edits))
+	}
+
+	if edits[0].StartFrame != 25.0 {
+		t.Fatalf("expected first StartFrame=25, got %.1f", edits[0].StartFrame)
+	}
+	last := edits[len(edits)-1]
+	if last.EndFrame != 175.0 {
+		t.Fatalf("expected last EndFrame=175 (no dropped tail edits), got %.1f", last.EndFrame)
+	}
+	if last.SourceEndFrame != 180.0 {
+		t.Fatalf("expected last SourceEndFrame=180, got %.1f", last.SourceEndFrame)
+	}
+
+	for i, e := range edits {
+		if e.StartFrame >= e.EndFrame {
+			t.Errorf("edit %d invalid timeline span [%.1f, %.1f)", i, e.StartFrame, e.EndFrame)
+		}
+		if e.SourceStartFrame < 0 || e.SourceEndFrame > 180.0 || e.SourceStartFrame >= e.SourceEndFrame {
+			t.Errorf("edit %d invalid/overflow source span [%.1f, %.1f)", i, e.SourceStartFrame, e.SourceEndFrame)
+		}
+		tlDur := int64(e.EndFrame - e.StartFrame)
+		srcDur := int64(e.SourceEndFrame - e.SourceStartFrame)
+		if deliverableTimelineDuration(srcDur, sourceFPS, timelineFPS) < tlDur {
+			t.Errorf("edit %d deliverable=%d < tlDur=%d", i, deliverableTimelineDuration(srcDur, sourceFPS, timelineFPS), tlDur)
+		}
+		if i < len(edits)-1 && edits[i+1].StartFrame != e.EndFrame {
+			t.Errorf("timeline gap between %d and %d: %.1f vs %.1f", i, i+1, e.EndFrame, edits[i+1].StartFrame)
+		}
+	}
+}

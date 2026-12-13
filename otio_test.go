@@ -626,3 +626,85 @@ func TestParseOTIOLinkGroups_ExistingTempFilesIfPresent(t *testing.T) {
 		t.Skipf("Cached OTIO file and debug_project_data.json are from mismatched timelines; skipping.")
 	}
 }
+
+func TestApplyOTIOLinkGroups_DenseShortCutsAndRateScaling(t *testing.T) {
+	// Dense 1-5 frame clips of identical duration within 5 frames of each other.
+	// Previously searchRange=5.0 caused clip at frame 5 (dur 3) to overwrite clip at frame 0 (dur 3).
+	durations := []float64{3, 2, 3, 1, 3, 2, 3, 4, 3, 1}
+	vOTIO := []OTIOChildItem{}
+	aOTIO := []OTIOChildItem{}
+	vItems := []TimelineItem{}
+	aItems := []TimelineItem{}
+
+	cursor := 0.0
+	for i, dur := range durations {
+		gid := i + 100
+		vOTIO = append(vOTIO, OTIOChildItem{
+			OTIOSchema: "Clip.2",
+			Name:       "cam.mov",
+			SourceRange: &OTIOTimeRange{
+				Duration: OTIORationalTime{Rate: 50.0, Value: dur * 2.0}, // 50fps OTIO rate for 25fps timeline
+			},
+			Metadata: &OTIOMetadata{ResolveOTIO: &OTIOResolveMetadata{LinkGroupID: intPtr(gid)}},
+		})
+		aOTIO = append(aOTIO, OTIOChildItem{
+			OTIOSchema: "Clip.2",
+			Name:       "cam.mov",
+			SourceRange: &OTIOTimeRange{
+				Duration: OTIORationalTime{Rate: 50.0, Value: dur * 2.0},
+			},
+			Metadata: &OTIOMetadata{ResolveOTIO: &OTIOResolveMetadata{LinkGroupID: intPtr(gid)}},
+		})
+		vItems = append(vItems, TimelineItem{
+			ID:         "v_" + string(rune('a'+i)),
+			Name:       "cam.mov",
+			TrackIndex: 1,
+			StartFrame: cursor,
+			Duration:   dur,
+		})
+		aItems = append(aItems, TimelineItem{
+			ID:         "a_" + string(rune('a'+i)),
+			Name:       "cam.mov",
+			TrackIndex: 1,
+			StartFrame: cursor,
+			Duration:   dur,
+		})
+		cursor += dur
+	}
+
+	otioTimeline := &OTIOTimeline{
+		OTIOSchema:      "Timeline.1",
+		GlobalStartTime: OTIORationalTime{Rate: 25.0, Value: 0.0},
+		Tracks: OTIOTracksStack{
+			OTIOSchema: "Stack.1",
+			Children: []OTIOTrack{
+				{OTIOSchema: "Track.1", Kind: "Video", Children: vOTIO},
+				{OTIOSchema: "Track.1", Kind: "Audio", Children: aOTIO},
+			},
+		},
+	}
+
+	pd := &ProjectDataPayload{
+		Timeline: Timeline{
+			FPS:             25.0,
+			VideoTrackItems: vItems,
+			AudioTrackItems: aItems,
+		},
+	}
+
+	if err := ApplyOTIOLinkGroupsToProjectData(otioTimeline, pd); err != nil {
+		t.Fatalf("ApplyOTIOLinkGroupsToProjectData failed: %v", err)
+	}
+
+	for i := range durations {
+		expectedGID := i + 100
+		vg := pd.Timeline.VideoTrackItems[i].LinkGroupID
+		ag := pd.Timeline.AudioTrackItems[i].LinkGroupID
+		if vg == nil || *vg != expectedGID {
+			t.Errorf("video[%d] LinkGroupID = %v, want %d", i, vg, expectedGID)
+		}
+		if ag == nil || *ag != expectedGID {
+			t.Errorf("audio[%d] LinkGroupID = %v, want %d", i, ag, expectedGID)
+		}
+	}
+}

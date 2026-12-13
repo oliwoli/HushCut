@@ -2096,71 +2096,91 @@ end
 -- =============================================================================
 
 
--- Forward declaration
-local unify_edit_instructions
+local function _round_half_up(val)
+  val = val or 0
+  if val >= 0 then return math.floor(val + 0.5) end
+  return -math.floor(-val + 0.5)
+end
+
+local function _source_frames_for_tl_dur(tl_dur, source_fps, timeline_fps)
+  if tl_dur <= 0 then return 0 end
+  if not timeline_fps or timeline_fps <= 1e-9 or not source_fps or source_fps <= 1e-9 then
+    return math.max(1, tl_dur)
+  end
+  return math.max(1, math.ceil(tl_dur * (source_fps / timeline_fps) - 1e-9))
+end
+
+local function _make_native_uncut_instruction(item, timeline_fps)
+  local src_fps = item.source_fps or timeline_fps
+  if src_fps < 1e-9 then src_fps = timeline_fps end
+  local tl_start = _round_half_up(item.start_frame or 0)
+  local tl_end = _round_half_up(item.end_frame or 0)
+  local tl_dur = math.max(0, tl_end - tl_start)
+  local src_to_tl = (timeline_fps > 1e-9) and (src_fps / timeline_fps) or 1.0
+  local src_start = _round_half_up((item.source_start_frame or 0) * src_to_tl)
+  local raw_src_end = _round_half_up((item.source_end_frame or 0) * src_to_tl)
+  local min_src = _source_frames_for_tl_dur(tl_dur, src_fps, timeline_fps)
+  local src_end = math.max(raw_src_end, src_start + min_src)
+  return {
+    source_start_frame = src_start,
+    source_end_frame = src_end,
+    start_frame = tl_start,
+    end_frame = tl_end,
+    enabled = true,
+  }
+end
 
 ---
--- Try to find items that match the record_frame and duration_val approximately.
--- If no exact match within tolerance, find the closest one by scanning ±search_range.
--- @param pd_items (table) A list of project data items to search through.
--- @param record_frame (number) The target timeline frame to match.
--- @param duration_val (number) The target duration to match.
--- @param track_index (number) The track index the item must be on.
--- @param frame_tolerance (number, optional) The tolerance for frame and duration matching.
--- @param search_range (number, optional) The number of frames to search forward and backward.
--- @return (table) A list containing the best match, or an empty list if none found.
+-- Deterministically matches an OTIO clip/stack to unconsumed ProjectData items
+-- on `track_index` using exact integer timeline start frame.
 --
-local function find_closest_match(pd_items, record_frame, duration_val, track_index, frame_tolerance, search_range)
-  frame_tolerance = frame_tolerance or 0.5
-  search_range = search_range or 5
+local function find_exact_otio_matches(pd_items, record_frame, duration_val, track_index, consumed_indices)
+  local target_start = _round_half_up(record_frame)
+  local exact_matches = {}
+  local best_idx = nil
+  local best_dur_diff = math.huge
 
-  local best_match = nil
-  local best_distance = math.huge
-
-  for offset = -search_range, search_range do
-    local frame_try = record_frame + offset
-    for _, item in ipairs(pd_items) do
-      if item.track_index == track_index then
-        local frame_diff = math.abs((item.start_frame or -1) - frame_try)
-        local duration_diff = math.abs((item.duration or -1) - duration_val)
-
-        if frame_diff < frame_tolerance and duration_diff < frame_tolerance then
-          return { item } -- Early return on valid match
-        end
-
-        -- Save closest one in case no good match is found
-        local distance = frame_diff + duration_diff
-        if distance < best_distance then
-          best_distance = distance
-          best_match = item
+  for idx, item in ipairs(pd_items) do
+    if not consumed_indices[idx] and item.track_index == track_index then
+      if _round_half_up(item.start_frame or -1) == target_start then
+        local dur_diff = math.abs((item.duration or -1) - duration_val)
+        if dur_diff < 0.5 then
+          table.insert(exact_matches, { idx = idx, item = item })
+        elseif dur_diff < best_dur_diff then
+          best_dur_diff = dur_diff
+          best_idx = idx
         end
       end
     end
   end
 
-  if best_match then
-    return { best_match }
+  if #exact_matches > 0 then
+    local res = {}
+    for _, entry in ipairs(exact_matches) do
+      consumed_indices[entry.idx] = true
+      table.insert(res, entry.item)
+    end
+    return res
+  end
+  if best_idx ~= nil then
+    consumed_indices[best_idx] = true
+    return { pd_items[best_idx] }
   end
   return {}
 end
 
 ---
--- (REVISED) First pass: Iterates through an OTIO track's children to find the
--- corresponding items in the project data and assign the `link_group_id`.
--- Now handles both Clips and Stacks (Compound Clips).
--- @param items (table) A list of OTIO items from a track.
--- @param pd_timeline (table) The project data timeline table.
--- @param pd_timeline_key (string) The key for the items list (e.g., 'video_track_items').
--- @param timeline_start_rate (number) The frame rate of the OTIO timeline.
--- @param timeline_start_frame (number) The global start frame of the timeline.
--- @param max_id (number) The current maximum link_group_id found so far.
--- @param track_index (number) The 1-based index of the current track.
--- @return (number) The updated maximum link_group_id.
+-- First pass: Iterates through an OTIO track's children to deterministically match
+-- corresponding items in the project data and assign `link_group_id`.
 --
 local function process_track_items(items, pd_timeline, pd_timeline_key,
-                                   _timeline_start_rate, timeline_start_frame,
+                                   timeline_start_rate, timeline_start_frame,
                                    max_id, track_index)
+  local timeline_fps = pd_timeline.fps or timeline_start_rate or 30.0
+  local start_scale = (timeline_start_rate and timeline_start_rate > 0) and (timeline_fps / timeline_start_rate) or 1.0
+  local tl_start_in_tl_fps = (timeline_start_frame or 0.0) * start_scale
   local playhead_frames = 0.0
+  local consumed_indices = {}
 
   for _, item in ipairs(items) do
     if item then
@@ -2168,19 +2188,24 @@ local function process_track_items(items, pd_timeline, pd_timeline_key,
       local duration_val = 0
       if item.source_range and item.source_range.duration and item.source_range.duration.value then
         duration_val = item.source_range.duration.value
+        local dur_rate = item.source_range.duration.rate
+        if dur_rate and dur_rate > 0 and timeline_fps > 0 then
+          duration_val = duration_val * (timeline_fps / dur_rate)
+        end
       end
 
       if string.find(item_schema, "gap") then
         playhead_frames = playhead_frames + duration_val
       elseif string.find(item_schema, "clip") or string.find(item_schema, "stack") then
-        local record_frame_float = playhead_frames + timeline_start_frame
+        local record_frame_float = playhead_frames + tl_start_in_tl_fps
         local pd_items = pd_timeline[pd_timeline_key] or {}
 
-        local corresponding_items = find_closest_match(
+        local corresponding_items = find_exact_otio_matches(
           pd_items,
           record_frame_float,
           duration_val,
-          track_index
+          track_index,
+          consumed_indices
         )
 
         if #corresponding_items == 0 then
@@ -2219,61 +2244,24 @@ local function process_track_items(items, pd_timeline, pd_timeline_key,
 end
 
 
----
--- Takes a list of linked items and unifies their edit instructions. It flattens
--- all intervals into a common `project_fps` domain and merges them.
--- @param items (table) A sequence of timeline items to unify.
--- @param project_fps (number) The canonical frame rate of the project to use for unification.
--- @return (table) A list of unified edit segments as {project_start_frame, project_end_frame, is_enabled}.
---
-unify_edit_instructions = function(items, project_fps)
-  local has_any_edits = false
-  for _, item in ipairs(items) do
-    if item.edit_instructions and #item.edit_instructions > 0 then
-      has_any_edits = true
-      break
-    end
-  end
-
+local function _unify_timeline_domain_intervals(items, timeline_fps)
   local EPSILON = 1e-9
-
-  -- Case: No items have edits. Find earliest start and latest end in project domain.
-  if not has_any_edits then
-    local min_start_proj = math.huge
-    local max_end_proj = -math.huge
-    for _, item in ipairs(items) do
-      local source_fps = item.source_fps or project_fps
-      if source_fps < EPSILON then source_fps = project_fps end
-      local conversion_ratio = project_fps / source_fps
-      min_start_proj = math.min(min_start_proj, (item.source_start_frame or 0.0) * conversion_ratio)
-      max_end_proj = math.max(max_end_proj, (item.source_end_frame or 0.0) * conversion_ratio)
-    end
-    if min_start_proj < max_end_proj then
-      return { { min_start_proj, max_end_proj, true } }
-    else
-      return {}
-    end
-  end
-
-  -- Case: At least one item has edits. Use sweep-line algorithm.
   local events = {}
   for _, item in ipairs(items) do
     if item.edit_instructions and #item.edit_instructions > 0 then
-      local source_fps = item.source_fps
-      if not source_fps or source_fps < EPSILON then
-        print("Warning: Item '" ..
-          tostring(item.id) .. "' has invalid source_fps. Assuming project_fps (" .. tostring(project_fps) .. ").")
-        source_fps = project_fps
-      end
-      local conversion_ratio = project_fps / source_fps
+      local src_fps = item.source_fps or timeline_fps
+      if src_fps < EPSILON then src_fps = timeline_fps end
+      local orig_tl_start = item.start_frame or 0.0
+      local orig_src_native = (item.source_start_frame or 0.0) * (src_fps / timeline_fps)
+      local src_to_tl = timeline_fps / src_fps
 
       for _, edit in ipairs(item.edit_instructions) do
         if edit.source_start_frame ~= nil and edit.source_end_frame ~= nil then
-          local proj_start = edit.source_start_frame * conversion_ratio
-          local proj_end = edit.source_end_frame * conversion_ratio
+          local tl_s = orig_tl_start + (edit.source_start_frame - orig_src_native) * src_to_tl
+          local tl_e = orig_tl_start + (edit.source_end_frame - orig_src_native) * src_to_tl
           local is_enabled = edit.enabled == nil or edit.enabled == true
-          table.insert(events, { frame = proj_start, type = 1, enabled = is_enabled }) -- 1 for start
-          table.insert(events, { frame = proj_end, type = -1, enabled = is_enabled })  -- -1 for end
+          table.insert(events, { frame = tl_s, type = 1, enabled = is_enabled })
+          table.insert(events, { frame = tl_e, type = -1, enabled = is_enabled })
         end
       end
     end
@@ -2292,8 +2280,7 @@ unify_edit_instructions = function(items, project_fps)
   local last_frame = events[1].frame
 
   for _, event in ipairs(events) do
-    local segment_duration = event.frame - last_frame
-    if segment_duration > EPSILON then
+    if event.frame - last_frame > EPSILON then
       local is_segment_enabled = active_enabled_count > 0
       local is_segment_active = active_enabled_count > 0 or active_disabled_count > 0
       if is_segment_active then
@@ -2304,76 +2291,81 @@ unify_edit_instructions = function(items, project_fps)
         })
       end
     end
-
-    if event.type == 1 then -- Start
-      if event.enabled then
-        active_enabled_count = active_enabled_count + 1
-      else
-        active_disabled_count =
-            active_disabled_count + 1
-      end
-    else -- End
-      if event.enabled then
-        active_enabled_count = active_enabled_count - 1
-      else
-        active_disabled_count =
-            active_disabled_count - 1
-      end
+    if event.type == 1 then
+      if event.enabled then active_enabled_count = active_enabled_count + 1
+      else active_disabled_count = active_disabled_count + 1 end
+    else
+      if event.enabled then active_enabled_count = active_enabled_count - 1
+      else active_disabled_count = active_disabled_count - 1 end
     end
     last_frame = event.frame
   end
 
   if #merged_segments == 0 then return {} end
 
-  -- Coalesce adjacent segments with the same 'enabled' status
   local final_edits = {}
-  local current_start, current_end, current_enabled = merged_segments[1].start_frame, merged_segments[1].end_frame,
-      merged_segments[1].enabled
+  local current_start = merged_segments[1].start_frame
+  local current_end = merged_segments[1].end_frame
+  local current_enabled = merged_segments[1].enabled
   for i = 2, #merged_segments do
-    local next_start, next_end, next_enabled = merged_segments[i].start_frame, merged_segments[i].end_frame,
-        merged_segments[i].enabled
-    if math.abs(next_start - current_end) < EPSILON and next_enabled == current_enabled then
-      current_end = next_end -- Merge
+    local seg = merged_segments[i]
+    if math.abs(seg.start_frame - current_end) < EPSILON and seg.enabled == current_enabled then
+      current_end = seg.end_frame
     else
       table.insert(final_edits, { current_start, current_end, current_enabled })
-      current_start, current_end, current_enabled = next_start, next_end, next_enabled
+      current_start, current_end, current_enabled = seg.start_frame, seg.end_frame, seg.enabled
     end
   end
   table.insert(final_edits, { current_start, current_end, current_enabled })
 
-  -- Filter for minimum duration
-  local min_duration_in_frames = 1.0
-  local filtered_edits = {}
+  local filtered = {}
   for _, edit in ipairs(final_edits) do
-    if (edit[2] - edit[1]) >= min_duration_in_frames then
-      table.insert(filtered_edits, edit)
+    if (edit[2] - edit[1]) >= (1.0 - 1e-6) then
+      table.insert(filtered, edit)
     end
   end
-  return filtered_edits
+  return filtered
 end
 
 
-local function clip_is_uncut(item)
+local function clip_is_uncut(item, timeline_fps)
   if not item.edit_instructions or #item.edit_instructions == 0 then
     return true
   end
-
   if #item.edit_instructions > 1 then
     return false
   end
 
-  -- Check if the only edit instruction is for the full clip
   local edit = item.edit_instructions[1]
   if edit.enabled == false then
     return false
   end
-  local TOLERANCE = 0.01
 
-  if math.abs((edit.start_frame or 0) - (item.start_frame or 0)) < TOLERANCE and
-      math.abs((edit.end_frame or 0) - (item.end_frame or 0)) < TOLERANCE and
-      math.abs((edit.source_start_frame or 0) - (item.source_start_frame or 0)) < TOLERANCE and
-      math.abs((edit.source_end_frame or 0) - (item.source_end_frame or 0)) < TOLERANCE then
-    return true
+  local tl_fps = timeline_fps
+  if not tl_fps or tl_fps < 1e-9 then
+    tl_fps = (project_data and project_data.timeline and project_data.timeline.fps) or item.source_fps or 30.0
+  end
+  local src_fps = item.source_fps or tl_fps
+  if src_fps < 1e-9 then src_fps = tl_fps end
+
+  local tl_start = _round_half_up(item.start_frame or 0)
+  local tl_end = _round_half_up(item.end_frame or 0)
+  local tl_dur = math.max(0, tl_end - tl_start)
+  local src_to_tl = src_fps / tl_fps
+  local expected_src_start = _round_half_up((item.source_start_frame or 0) * src_to_tl)
+  local expected_src_end = _round_half_up((item.source_end_frame or 0) * src_to_tl)
+  local min_src = _source_frames_for_tl_dur(tl_dur, src_fps, tl_fps)
+  local expected_src_end_max = math.max(expected_src_end, expected_src_start + min_src)
+
+  local e_tl_start = _round_half_up(edit.start_frame or 0)
+  local e_tl_end = _round_half_up(edit.end_frame or 0)
+  local e_src_start = edit.source_start_frame or 0
+  local e_src_end = edit.source_end_frame or 0
+
+  if e_tl_start == tl_start and e_tl_end == tl_end and math.abs(e_src_start - expected_src_start) <= 1.0 then
+    if math.abs(e_src_end - expected_src_end) <= 1.0 or math.abs(e_src_end - expected_src_end_max) <= 1.0 then
+      return true
+    end
   end
 
   return false
@@ -2386,8 +2378,8 @@ local function are_edits_equivalent(item1, item2)
   for i = 1, #edits1 do
     local e1 = edits1[i]
     local e2 = edits2[i]
-    if math.abs((e1.start_frame or 0) - (e2.start_frame or 0)) > 0.01 or
-       math.abs((e1.end_frame or 0) - (e2.end_frame or 0)) > 0.01 or
+    if _round_half_up(e1.start_frame or 0) ~= _round_half_up(e2.start_frame or 0) or
+       _round_half_up(e1.end_frame or 0) ~= _round_half_up(e2.end_frame or 0) or
        (e1.enabled == false) ~= (e2.enabled == false) then
       return false
     end
@@ -2397,7 +2389,7 @@ end
 
 ---
 -- Reads an OTIO file to find linked clips, unifies their edit instructions
--- by converting to a common frame rate domain, and overwrites the project data.
+-- with exact integer timeline/source boundaries, and preserves uncut linked groups.
 -- @param input_otio_path (string) Path to the OTIO JSON file.
 --
 local function unify_linked_items_in_project_data(input_otio_path)
@@ -2464,19 +2456,35 @@ local function unify_linked_items_in_project_data(input_otio_path)
     end
   end
 
-  -- Note: Unlinked items (link_group_id is nil) are left untouched and are NOT grouped.
+  -- Note: Unlinked items (link_group_id is nil) are left untouched here.
 
-  -- Main processing loop with unification logic
   for link_id, group_items in pairs(items_by_link_group) do
     if #group_items > 1 then
       local edited_items = {}
       for _, item in ipairs(group_items) do
-        if item.edit_instructions and #item.edit_instructions > 0 and not clip_is_uncut(item) then
+        if item.edit_instructions and #item.edit_instructions > 0 and not clip_is_uncut(item, timeline_fps) then
           table.insert(edited_items, item)
         end
       end
 
-      if #edited_items > 0 then
+      if #edited_items == 0 then
+        local has_any_inst = false
+        for _, item in ipairs(group_items) do
+          if item.edit_instructions and #item.edit_instructions > 0 then
+            has_any_inst = true
+            break
+          end
+        end
+        if has_any_inst then
+          for _, item in ipairs(group_items) do
+            if not item.edit_instructions or #item.edit_instructions == 0 or clip_is_uncut(item, timeline_fps) then
+              item.edit_instructions = { _make_native_uncut_instruction(item, timeline_fps) }
+            end
+          end
+          print("Info: Group " .. tostring(link_id) ..
+            ": Normalized uncut linked group across " .. tostring(#group_items) .. " items.")
+        end
+      else
         local is_keep_silence = false
         for _, it in ipairs(edited_items) do
           for _, inst in ipairs(it.edit_instructions or {}) do
@@ -2503,6 +2511,7 @@ local function unify_linked_items_in_project_data(input_otio_path)
           local template_item = edited_items[1]
           local template_fps = template_item.source_fps or project_fps
           if template_fps < EPSILON then template_fps = project_fps end
+          local template_orig_src_native = (template_item.source_start_frame or 0.0) * (template_fps / timeline_fps)
           print("Info: Group " ..
             tostring(link_id) .. ": Applying template edits from item '" .. tostring(template_item.id) .. "'.")
           for _, target_item in ipairs(group_items) do
@@ -2510,22 +2519,39 @@ local function unify_linked_items_in_project_data(input_otio_path)
               local new_instructions = {}
               local target_fps = target_item.source_fps or project_fps
               if target_fps < EPSILON then target_fps = project_fps end
+              local target_orig_src_native = (target_item.source_start_frame or 0.0) * (target_fps / timeline_fps)
+              local stagger_sec = ((template_item.start_frame or 0.0) - (target_item.start_frame or 0.0)) / timeline_fps
+
               for _, inst in ipairs(template_item.edit_instructions) do
-                local start_sec = inst.source_start_frame / template_fps
-                local end_sec = inst.source_end_frame / template_fps
-                table.insert(new_instructions, {
-                  source_start_frame = start_sec * target_fps,
-                  source_end_frame = end_sec * target_fps,
-                  start_frame = inst.start_frame,
-                  end_frame = inst.end_frame,
-                  enabled = inst.enabled == nil or inst.enabled,
-                })
+                local tl_start = _round_half_up(inst.start_frame)
+                local tl_end = _round_half_up(inst.end_frame)
+                local tl_dur = tl_end - tl_start
+                if tl_dur > 0 then
+                  local rel_start_sec = (inst.source_start_frame - template_orig_src_native) / template_fps
+                  local new_src_start = _round_half_up(
+                    target_orig_src_native + (rel_start_sec + stagger_sec) * target_fps
+                  )
+                  local min_src = _source_frames_for_tl_dur(tl_dur, target_fps, timeline_fps)
+                  table.insert(new_instructions, {
+                    source_start_frame = new_src_start,
+                    source_end_frame = new_src_start + min_src,
+                    start_frame = tl_start,
+                    end_frame = tl_end,
+                    enabled = inst.enabled == nil or inst.enabled,
+                  })
+                end
               end
 
               if is_keep_silence then
                 for i = 1, #new_instructions - 1 do
-                  new_instructions[i].source_end_frame = new_instructions[i + 1].source_start_frame
                   new_instructions[i].end_frame = new_instructions[i + 1].start_frame
+                  new_instructions[i].source_end_frame = new_instructions[i + 1].source_start_frame
+                  local tl_dur = new_instructions[i].end_frame - new_instructions[i].start_frame
+                  local min_src = _source_frames_for_tl_dur(tl_dur, target_fps, timeline_fps)
+                  if (new_instructions[i].source_end_frame - new_instructions[i].source_start_frame) < min_src then
+                    local adj = new_instructions[i].source_start_frame + min_src
+                    new_instructions[i].source_end_frame = adj
+                  end
                 end
               end
 
@@ -2536,32 +2562,26 @@ local function unify_linked_items_in_project_data(input_otio_path)
           end
         -- Case 2: Complex Merge (multiple items have conflicting edits)
         else
-          print("Warning: Group " ..
-            tostring(link_id) .. ": Found " .. tostring(#edited_items) .. " items with conflicting edits. Performing complex merge.")
-          local unified_edits_proj_domain = unify_edit_instructions(edited_items, project_fps)
+          print("Warning: Group " .. tostring(link_id) ..
+            ": Found " .. tostring(#edited_items) .. " items with conflicting edits. Performing complex merge.")
+          local unified_tl_intervals = _unify_timeline_domain_intervals(edited_items, timeline_fps)
           local group_timeline_anchor = math.huge
           for _, item in ipairs(group_items) do
-            group_timeline_anchor = math.min(group_timeline_anchor,
-              item.start_frame or math.huge)
+            group_timeline_anchor = math.min(group_timeline_anchor, item.start_frame or math.huge)
           end
           if group_timeline_anchor == math.huge then group_timeline_anchor = 0.0 end
 
-          local final_timeline_segments, timeline_playhead = {}, math.floor(group_timeline_anchor + 0.5)
-          local proj_to_timeline_ratio = timeline_fps / project_fps
-          for _, edit in ipairs(unified_edits_proj_domain) do
+          local final_timeline_segments, timeline_playhead = {}, _round_half_up(group_timeline_anchor)
+          for _, edit in ipairs(unified_tl_intervals) do
             local is_enabled = edit[3]
             if is_keep_silence or is_enabled then
-              local proj_duration = edit[2] - edit[1]
-              local timeline_duration_float = proj_duration * proj_to_timeline_ratio
-              if timeline_duration_float >= 1.0 then
-                local tl_start = math.floor(timeline_playhead + 0.5)
-                local tl_end = math.floor(timeline_playhead + timeline_duration_float + 0.5)
-                if tl_end <= tl_start then
-                  tl_end = tl_start + 1
-                end
+              local seg_dur = _round_half_up(edit[2] - edit[1])
+              if seg_dur >= 1 then
+                local tl_start = timeline_playhead
+                local tl_end = timeline_playhead + seg_dur
                 table.insert(final_timeline_segments, {
-                  proj_start = edit[1],
-                  proj_end = edit[2],
+                  orig_tl_start = edit[1],
+                  orig_tl_end = edit[2],
                   tl_start = tl_start,
                   tl_end = tl_end,
                   enabled = is_enabled,
@@ -2575,20 +2595,16 @@ local function unify_linked_items_in_project_data(input_otio_path)
             local new_edit_instructions = {}
             local source_fps = item.source_fps or project_fps
             if source_fps < EPSILON then source_fps = project_fps end
-            local proj_to_src_ratio = source_fps / project_fps
+            local orig_src_native = (item.source_start_frame or 0.0) * (source_fps / timeline_fps)
+            local item_orig_tl_start = item.start_frame or 0.0
             for _, segment in ipairs(final_timeline_segments) do
-              local source_start = segment.proj_start * proj_to_src_ratio
-              local source_end = segment.proj_end * proj_to_src_ratio
-              if not is_keep_silence then
-                local tl_dur = segment.tl_end - segment.tl_start
-                local min_src = math.ceil(tl_dur * (source_fps / timeline_fps))
-                if (source_end - source_start) < min_src then
-                  source_end = source_start + min_src
-                end
-              end
+              local tl_dur = segment.tl_end - segment.tl_start
+              local rel_sec = (segment.orig_tl_start - item_orig_tl_start) / timeline_fps
+              local source_start = _round_half_up(orig_src_native + rel_sec * source_fps)
+              local min_src = _source_frames_for_tl_dur(tl_dur, source_fps, timeline_fps)
               table.insert(new_edit_instructions, {
                 source_start_frame = source_start,
-                source_end_frame = source_end,
+                source_end_frame = source_start + min_src,
                 start_frame = segment.tl_start,
                 end_frame = segment.tl_end,
                 enabled = segment.enabled,
@@ -2597,8 +2613,15 @@ local function unify_linked_items_in_project_data(input_otio_path)
 
             if is_keep_silence then
               for i = 1, #new_edit_instructions - 1 do
-                new_edit_instructions[i].source_end_frame = new_edit_instructions[i + 1].source_start_frame
                 new_edit_instructions[i].end_frame = new_edit_instructions[i + 1].start_frame
+                new_edit_instructions[i].source_end_frame = new_edit_instructions[i + 1].source_start_frame
+                local tl_dur = new_edit_instructions[i].end_frame - new_edit_instructions[i].start_frame
+                local min_src = _source_frames_for_tl_dur(tl_dur, source_fps, timeline_fps)
+                if (new_edit_instructions[i].source_end_frame -
+                    new_edit_instructions[i].source_start_frame) < min_src then
+                  local adj = new_edit_instructions[i].source_start_frame + min_src
+                  new_edit_instructions[i].source_end_frame = adj
+                end
               end
             end
 
@@ -2671,112 +2694,56 @@ end
 -- @param expected_clips (table) A list of clip info tables that were intended to be appended.
 -- @return (boolean) True if the timeline state is correct, false otherwise.
 --
-local function _verify_timeline_state(_bmd_timeline, _expected_clips)
-  -- print("Verifying timeline state...")
-  TRACKER:complete_task("verify")
-  return true
+local function _verify_timeline_state(bmd_timeline, expected_clips)
+  print("Verifying timeline state...")
+  TRACKER:update_task_progress("verify", 1.0, "Verifying")
 
-  -- TRACKER:update_task_progress("verify", 1.0, "Verifying")
+  local expected_cuts = {}
+  for _, clip in ipairs(expected_clips) do
+    local key = tostring(clip.mediaType) ..
+        "-" .. tostring(clip.trackIndex) .. "-" .. tostring(_round_half_up(clip.recordFrame))
+    expected_cuts[key] = (expected_cuts[key] or 0) + 1
+  end
 
-  -- local MAX_FRAME_TOLERANCE = 1
+  local actual_video_items = get_items_by_tracktype("video", bmd_timeline)
+  local actual_audio_items = get_items_by_tracktype("audio", bmd_timeline)
+  local actual_counts = {}
 
-  -- -- Build a counter of expected cuts.
-  -- -- Key format: "mediaType-trackIndex-recordFrame"
-  -- local expected_cuts = {}
-  -- for _, clip in ipairs(expected_clips) do
-  --   -- Key uses the integer part of the recordFrame for grouping.
-  --   local key = tostring(clip.mediaType) ..
-  --       "-" .. tostring(clip.trackIndex) .. "-" .. tostring(math.floor(clip.recordFrame))
-  --   expected_cuts[key] = (expected_cuts[key] or 0) + 1
-  -- end
+  for _, item in ipairs(actual_video_items) do
+    local key = "1-" .. tostring(item.track_index) .. "-" .. tostring(_round_half_up(item.start_frame))
+    actual_counts[key] = (actual_counts[key] or 0) + 1
+  end
+  for _, item in ipairs(actual_audio_items) do
+    local key = "2-" .. tostring(item.track_index) .. "-" .. tostring(_round_half_up(item.start_frame))
+    actual_counts[key] = (actual_counts[key] or 0) + 1
+  end
 
-  -- -- Get actual items from the timeline and group them by track for efficient searching.
-  -- local actual_video_items = get_items_by_tracktype("video", bmd_timeline)
-  -- local actual_audio_items = get_items_by_tracktype("audio", bmd_timeline)
-  -- local actual_clips_by_track = {} -- Key: "mediaType-trackIndex"
+  local missing = {}
+  for key, expected_count in pairs(expected_cuts) do
+    local found_count = actual_counts[key] or 0
+    if found_count < expected_count then
+      table.insert(missing, { key = key, count = expected_count - found_count })
+    end
+  end
 
-  -- for _, item in ipairs(actual_video_items) do
-  --   local key = "1-" .. tostring(item.track_index)
-  --   if not actual_clips_by_track[key] then actual_clips_by_track[key] = {} end
-  --   table.insert(actual_clips_by_track[key], math.floor(item.start_frame))
-  -- end
-  -- for _, item in ipairs(actual_audio_items) do
-  --   local key = "2-" .. tostring(item.track_index)
-  --   if not actual_clips_by_track[key] then actual_clips_by_track[key] = {} end
-  --   table.insert(actual_clips_by_track[key], math.floor(item.start_frame))
-  -- end
-
-  -- local matched = {}
-
-  -- -- Iterate through expected cuts and perform fuzzy matching.
-  -- for key, count in pairs(expected_cuts) do
-  --   local parts = {}
-  --   for part in string.gmatch(key, "[^-]+") do table.insert(parts, part) end
-  --   local media_type = tonumber(parts[1])
-  --   local track_index = tonumber(parts[2])
-  --   local expected_frame = tonumber(parts[3])
-
-  --   local track_key = tostring(media_type) .. "-" .. tostring(track_index)
-  --   local actual_frames_on_track = actual_clips_by_track[track_key] or {}
-  --   local unmatched_frames = {} -- Create a mutable copy
-  --   for _, f in ipairs(actual_frames_on_track) do table.insert(unmatched_frames, f) end
-
-  --   for _ = 1, count do
-  --     local best_match_frame = nil
-  --     local best_match_index = -1
-  --     local best_diff = math.huge
-
-  --     -- Find the closest actual frame to the expected one within tolerance.
-  --     for i, frame in ipairs(unmatched_frames) do
-  --       local diff = math.abs(frame - expected_frame)
-  --       if diff <= MAX_FRAME_TOLERANCE and diff < best_diff then
-  --         best_match_frame = frame
-  --         best_match_index = i
-  --         best_diff = diff
-  --       end
-  --     end
-
-  --     if best_match_frame then
-  --       table.remove(unmatched_frames, best_match_index) -- Consume the match
-  --       matched[key] = (matched[key] or 0) + 1
-  --       if best_diff > 0 then
-  --         local type_str = (media_type == 1 and "video") or "audio"
-  --         print("  - Fuzzy match on " .. type_str .. " track " .. track_index .. " at frame " ..
-  --           expected_frame .. " (matched frame " .. best_match_frame .. ")")
-  --       end
-  --     end
-  --   end
-  --   -- Update the list of available frames for the next search on this track.
-  --   actual_clips_by_track[track_key] = unmatched_frames
-  -- end
-
-  -- -- Determine what's missing by comparing expected vs matched counts.
-  -- local missing = {}
-  -- for key, expected_count in pairs(expected_cuts) do
-  --   local found_count = matched[key] or 0
-  --   if found_count < expected_count then
-  --     table.insert(missing, { key = key, count = expected_count - found_count })
-  --   end
-  -- end
-
-  -- if #missing == 0 then
-  --   print("  - Verification successful. All expected clips were found (with fuzzy tolerance).")
-  --   TRACKER:complete_task("verify")
-  --   return true
-  -- else
-  --   print("  - Verification FAILED. The following clips are missing:")
-  --   for _, miss in ipairs(missing) do
-  --     local parts = {}
-  --     for part in string.gmatch(miss.key, "[^-]+") do table.insert(parts, part) end
-  --     local media_type = tonumber(parts[1])
-  --     local track_index = tonumber(parts[2])
-  --     local frame = tonumber(parts[3])
-  --     local track_type = (media_type == 1 and "video") or "audio"
-  --     print("    - Missing " .. miss.count .. " clip(s) on " .. track_type .. " track " .. track_index ..
-  --       " at frame " .. frame)
-  --   end
-  --   return false
-  -- end
+  if #missing == 0 then
+    print("  - Verification successful. All expected clips matched exact integer frames.")
+    TRACKER:complete_task("verify")
+    return true
+  else
+    print("  - Verification FAILED. The following clips are missing:")
+    for _, miss in ipairs(missing) do
+      local parts = {}
+      for part in string.gmatch(miss.key, "[^-]+") do table.insert(parts, part) end
+      local media_type = tonumber(parts[1])
+      local track_index = tonumber(parts[2])
+      local frame = tonumber(parts[3])
+      local track_type = (media_type == 1 and "video") or "audio"
+      print("    - Missing " .. miss.count .. " clip(s) on " .. track_type .. " track " .. track_index ..
+        " at frame " .. frame)
+    end
+    return false
+  end
 end
 
 ---
@@ -2865,51 +2832,60 @@ end
 
 local function _append_clips_to_timeline(target_timeline, target_media_pool, timeline_items, tl_needs_clearing)
   local grouped_clips = {}
+  local timeline_fps = (project_data and project_data.timeline and project_data.timeline.fps) or 30.0
 
   for _, item in ipairs(timeline_items) do
-    if tl_needs_clearing and clip_is_uncut(item) then
+    if tl_needs_clearing and clip_is_uncut(item, timeline_fps) then
       print("Skipping uncut item '" .. (item.name or "Unnamed") .. "' from appending on cleared timeline.")
     elseif not item.bmd_item then
       print("Warning: Skipping item '" .. (item.name or "Unnamed") .. "' because it has no 'bmd_item'.")
-    elseif item.edit_instructions and #item.edit_instructions > 0 then
-      if not item.bmd_mpi then item.bmd_mpi = item.bmd_item:GetMediaPoolItem() end
-      if not item.bmd_mpi then
-        print("Warning: Skipping item '" .. (item.name or "Unnamed") ..
-              "' because its MediaPoolItem could not be found.")
-      else
-        local media_type = item.track_type == "video" and 1 or 2
-        for _, edit in ipairs(item.edit_instructions) do
-          local record_frame = math.floor((edit.start_frame or 0) + 0.5)
-          local end_frame = math.floor((edit.end_frame or 0) + 0.5)
+    else
+      local edits_to_append = item.edit_instructions or {}
+      if not tl_needs_clearing and #edits_to_append == 0 then
+        edits_to_append = { _make_native_uncut_instruction(item, timeline_fps) }
+      end
+      if #edits_to_append > 0 then
+        if not item.bmd_mpi then item.bmd_mpi = item.bmd_item:GetMediaPoolItem() end
+        if not item.bmd_mpi then
+          print("Warning: Skipping item '" .. (item.name or "Unnamed") ..
+                "' because its MediaPoolItem could not be found.")
+        else
+          local media_type = item.track_type == "video" and 1 or 2
+          for _, edit in ipairs(edits_to_append) do
+            local record_frame = _round_half_up(edit.start_frame or 0)
+            local end_frame = _round_half_up(edit.end_frame or 0)
+            local source_start = _round_half_up(edit.source_start_frame or 0)
+            local source_end = _round_half_up(edit.source_end_frame or 0)
 
-          if (end_frame - record_frame) >= 1 then
-            local clip_info_for_api = {
-              mediaPoolItem = item.bmd_mpi,
-              startFrame = edit.source_start_frame or 0,
-              endFrame = edit.source_end_frame or 0,
-              recordFrame = record_frame,
-              trackIndex = item.track_index,
-              mediaType = media_type,
-            }
-            local link_id = item.link_group_id
-            if not link_id then
-              link_id = "unlinked_" .. tostring(item.id or tostring(item))
+            if (end_frame - record_frame) >= 1 and source_end > source_start then
+              local clip_info_for_api = {
+                mediaPoolItem = item.bmd_mpi,
+                startFrame = source_start,
+                endFrame = source_end,
+                recordFrame = record_frame,
+                trackIndex = item.track_index,
+                mediaType = media_type,
+              }
+              local link_id = item.link_group_id
+              if not link_id then
+                link_id = "unlinked_" .. tostring(item.id or tostring(item))
+              end
+              local link_key = tostring(link_id) .. "-" .. tostring(record_frame)
+              local target_ch = nil
+              if media_type == 2 and item.source_channel then
+                target_ch = item.source_channel.channel_idx
+              end
+              local appended_clip = {
+                clip_info = clip_info_for_api,
+                link_key = link_key,
+                enabled = edit.enabled == nil or edit.enabled,
+                auto_linked = false,
+                target_channel = target_ch,
+                source_audio_mapping = item.source_audio_mapping,
+              }
+              if not grouped_clips[link_key] then grouped_clips[link_key] = {} end
+              table.insert(grouped_clips[link_key], appended_clip)
             end
-            local link_key = tostring(link_id) .. "-" .. tostring(record_frame)
-            local target_ch = nil
-            if media_type == 2 and item.source_channel then
-              target_ch = item.source_channel.channel_idx
-            end
-            local appended_clip = {
-              clip_info = clip_info_for_api,
-              link_key = link_key,
-              enabled = edit.enabled == nil or edit.enabled,
-              auto_linked = false,
-              target_channel = target_ch,
-              source_audio_mapping = item.source_audio_mapping,
-            }
-            if not grouped_clips[link_key] then grouped_clips[link_key] = {} end
-            table.insert(grouped_clips[link_key], appended_clip)
           end
         end
       end
@@ -3043,30 +3019,32 @@ local function _append_clips_to_timeline(target_timeline, target_media_pool, tim
         target_timeline:DeleteClips(spillover_items)
       end
 
-      -- Remap target items to desired channel
+      -- Remap target items to desired channel using exact integer start frame
+      local target_by_start = {}
+      for _, it in ipairs(new_target_items) do
+        target_by_start[_round_half_up(it:GetStart(true))] = it
+      end
       for _, c in ipairs(clips_for_track) do
-        local rf = math.floor(c.clip_info.recordFrame + 0.5)
-        for _, it in ipairs(new_target_items) do
-          if math.abs(math.floor(it:GetStart() + 0.5) - rf) <= 1 then
-            local mapping_str = c.source_audio_mapping
-            if not mapping_str or mapping_str == "" then
-              local ch = (c.target_channel or 0) + 1
-              local mapping_obj = {
-                track_mapping = {
-                  ["1"] = {
-                    channel_idx = { ch },
-                    type = "mono",
-                    mute = false,
-                  }
+        local rf = _round_half_up(c.clip_info.recordFrame)
+        local it = target_by_start[rf]
+        if it then
+          local mapping_str = c.source_audio_mapping
+          if not mapping_str or mapping_str == "" then
+            local ch = (c.target_channel or 0) + 1
+            local mapping_obj = {
+              track_mapping = {
+                ["1"] = {
+                  channel_idx = { ch },
+                  type = "mono",
+                  mute = false,
                 }
               }
-              local ok, encoded = pcall(json.encode, mapping_obj)
-              if ok and encoded then mapping_str = encoded end
-            end
-            if mapping_str and mapping_str ~= "" then
-              it:SetSourceAudioChannelMapping(mapping_str)
-            end
-            break
+            }
+            local ok, encoded = pcall(json.encode, mapping_obj)
+            if ok and encoded then mapping_str = encoded end
+          end
+          if mapping_str and mapping_str ~= "" then
+            it:SetSourceAudioChannelMapping(mapping_str)
           end
         end
       end
@@ -3175,7 +3153,7 @@ local function append_and_link_timeline_items(create_new, task_id)
     local all_clips_to_delete = {}
     local seen_items = {}
     for _, item in ipairs(timeline_items) do
-      if item.bmd_item and not clip_is_uncut(item) then
+      if item.bmd_item and not clip_is_uncut(item, project_data.timeline.fps) then
         if not seen_items[item.bmd_item] then
           seen_items[item.bmd_item] = true
           table.insert(all_clips_to_delete, item.bmd_item)
@@ -3204,7 +3182,9 @@ local function append_and_link_timeline_items(create_new, task_id)
   -- ... Append, Verify, and Link logic follows ...
   local success, num_retries, sleep_time = false, 4, 2.5
   for attempt = 1, num_retries do
-    local processed_clips, bmd_items_from_api = _append_clips_to_timeline(target_timeline, media_pool, timeline_items, tl_needs_clearing)
+    local processed_clips, bmd_items_from_api = _append_clips_to_timeline(
+      target_timeline, media_pool, timeline_items, tl_needs_clearing
+    )
 
     if #processed_clips == 0 then
       success = true; break
@@ -3218,60 +3198,25 @@ local function append_and_link_timeline_items(create_new, task_id)
 
       -- === START: NEW POST-VERIFICATION LOGIC ===
 
-      -- 1. Identify auto-linked clips.
-      local auto_linked_keys = {}
-      for _, clip in ipairs(processed_clips) do
-        if clip.auto_linked then auto_linked_keys[clip.link_key] = true end
-      end
-
-      -- 2. Build expected clips list by track for robust fuzzy-tolerance matching
-      local expected_by_track = {}
-      local link_key_lookup = {}
+      -- 1. Build exact deterministic lookup map by (mediaType, trackIndex, recordFrame)
+      local exact_lookup = {}
       for _, appended_clip in ipairs(processed_clips) do
-        local clip_info, link_key = appended_clip.clip_info, appended_clip.link_key
-        local rf = math.floor(clip_info.recordFrame + 0.5)
-        local lookup_key = tostring(clip_info.mediaType) ..
+        local clip_info = appended_clip.clip_info
+        local rf = _round_half_up(clip_info.recordFrame)
+        local key = tostring(clip_info.mediaType) ..
             "-" .. tostring(clip_info.trackIndex) .. "-" .. tostring(rf)
-        link_key_lookup[lookup_key] = link_key
-
-        local track_key = tostring(clip_info.mediaType) .. "-" .. tostring(clip_info.trackIndex)
-        if not expected_by_track[track_key] then expected_by_track[track_key] = {} end
-        table.insert(expected_by_track[track_key], appended_clip)
+        exact_lookup[key] = appended_clip
       end
 
-      -- 3. Get the fresh list of actual items from the timeline after appending.
+      -- 2. Get the fresh list of actual items from the timeline after appending.
       local actual_items = {}
       for _, item in ipairs(get_items_by_tracktype("video", target_timeline)) do table.insert(actual_items, item) end
       for _, item in ipairs(get_items_by_tracktype("audio", target_timeline)) do table.insert(actual_items, item) end
 
-      -- Helper for robust lookup with +-2 frame tolerance to guard against floating-point rounding
       local function get_matching_appended_clip(media_type, track_index, actual_start)
-        local actual_frame = math.floor(actual_start + 0.5)
-        local track_key = tostring(media_type) .. "-" .. tostring(track_index)
-        local exact_key = track_key .. "-" .. tostring(actual_frame)
-        local candidates = expected_by_track[track_key]
-        if not candidates then return nil end
-
-        if link_key_lookup[exact_key] then
-          for _, cand in ipairs(candidates) do
-            if math.floor(cand.clip_info.recordFrame + 0.5) == actual_frame then
-              return cand
-            end
-          end
-        end
-
-        local best_cand = nil
-        local best_diff = 999999
-        for _, cand in ipairs(candidates) do
-          local exp_frame = math.floor(cand.clip_info.recordFrame + 0.5)
-          local diff = math.abs(actual_frame - exp_frame)
-          if diff <= 2 and diff < best_diff then
-            best_diff = diff
-            best_cand = cand
-            if diff == 0 then break end
-          end
-        end
-        return best_cand
+        local rf = _round_half_up(actual_start)
+        local key = tostring(media_type) .. "-" .. tostring(track_index) .. "-" .. tostring(rf)
+        return exact_lookup[key]
       end
 
       -- 4. Handle disabled clips by coloring them.

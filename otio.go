@@ -87,10 +87,11 @@ func ApplyOTIOLinkGroupsToProjectData(otioTimeline *OTIOTimeline, pd *ProjectDat
 		return fmt.Errorf("invalid nil arguments")
 	}
 
-	const frameTolerance = 0.5
-	const searchRange = 5.0
-
+	timelineFPS := pd.Timeline.FPS
 	globalStartFrame := otioTimeline.GlobalStartTime.Value
+	if otioTimeline.GlobalStartTime.Rate > 0 && timelineFPS > 0 {
+		globalStartFrame = globalStartFrame * (timelineFPS / otioTimeline.GlobalStartTime.Rate)
+	}
 	trackTypeCounters := make(map[string]int)
 
 	for _, track := range otioTimeline.Tracks.Children {
@@ -109,12 +110,16 @@ func ApplyOTIOLinkGroupsToProjectData(otioTimeline *OTIOTimeline, pd *ProjectDat
 			targetItems = pd.Timeline.AudioTrackItems
 		}
 
+		consumed := make(map[int]bool)
 		playheadFrames := 0.0
 
 		for _, child := range track.Children {
 			durationVal := 0.0
 			if child.SourceRange != nil {
 				durationVal = child.SourceRange.Duration.Value
+				if child.SourceRange.Duration.Rate > 0 && timelineFPS > 0 {
+					durationVal = durationVal * (timelineFPS / child.SourceRange.Duration.Rate)
+				}
 			}
 
 			schema := strings.ToLower(child.OTIOSchema)
@@ -125,33 +130,31 @@ func ApplyOTIOLinkGroupsToProjectData(otioTimeline *OTIOTimeline, pd *ProjectDat
 
 			if strings.Contains(schema, "clip") || strings.Contains(schema, "stack") {
 				recordFrame := playheadFrames + globalStartFrame
+				targetStartInt := int64(math.Round(recordFrame))
 
-				// Find exact matches within frameTolerance
+				// Deterministic exact-integer-start match with consumed tracking (no +-5 fuzzy scan).
 				var matchedIndices []int
-				var bestFallbackIdx = -1
-				var bestDistance = math.MaxFloat64
+				bestIdx := -1
+				bestDurDiff := math.MaxFloat64
 
 				for i, item := range targetItems {
-					if item.TrackIndex != trackIndex {
+					if item.TrackIndex != trackIndex || consumed[i] {
 						continue
 					}
 
-					frameDiff := math.Abs(item.StartFrame - recordFrame)
-					durDiff := math.Abs(item.Duration - durationVal)
-
-					if frameDiff < frameTolerance && durDiff < frameTolerance {
-						matchedIndices = append(matchedIndices, i)
-					} else if len(matchedIndices) == 0 && frameDiff <= searchRange && durDiff < frameTolerance {
-						dist := frameDiff + durDiff
-						if dist < bestDistance {
-							bestDistance = dist
-							bestFallbackIdx = i
+					if int64(math.Round(item.StartFrame)) == targetStartInt {
+						durDiff := math.Abs(item.Duration - durationVal)
+						if durDiff < 0.5 {
+							matchedIndices = append(matchedIndices, i)
+						} else if durDiff < bestDurDiff {
+							bestDurDiff = durDiff
+							bestIdx = i
 						}
 					}
 				}
 
-				if len(matchedIndices) == 0 && bestFallbackIdx >= 0 {
-					matchedIndices = append(matchedIndices, bestFallbackIdx)
+				if len(matchedIndices) == 0 && bestIdx >= 0 {
+					matchedIndices = append(matchedIndices, bestIdx)
 				}
 
 				if len(matchedIndices) > 0 {
@@ -162,6 +165,7 @@ func ApplyOTIOLinkGroupsToProjectData(otioTimeline *OTIOTimeline, pd *ProjectDat
 					}
 
 					for _, idx := range matchedIndices {
+						consumed[idx] = true
 						if kind == "video" {
 							pd.Timeline.VideoTrackItems[idx].LinkGroupID = linkGroupID
 						} else {

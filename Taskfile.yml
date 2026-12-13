@@ -31,3 +31,15 @@ tasks:
     summary: Runs the application in development mode
     cmds:
       - wails3 dev -config ./build/config.yml -port {{.VITE_PORT}}
+
+  test:
+    summary: Runs Go unit tests, Python 1:1 Resolve simulator E2E tests, and Lua checks
+    cmds:
+      - go test ./... -v
+      - |
+        PY="python3"
+        if [ -x "python-backend/.venv/bin/python" ]; then PY="python-backend/.venv/bin/python"; fi
+        "$PY" -m unittest discover -s python-backend/tests -v
+        "$PY" -m unittest discover -s python-backend/src -p "test_*.py" -v
+      - luajit -bl python-backend/src/HushCut.lua > /dev/null
+      - luacheck --no-global --no-max-line-length python-backend/src/HushCut.lua

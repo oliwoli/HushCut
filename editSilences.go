@@ -47,20 +47,59 @@ func MapSourceToTimeline(sourceFrameTime float64, clipData ClipData) float64 {
 	return sourceFrameTime + timelineOffset
 }
 
-func defaultUncutEditInstruction(item *TimelineItem) []EditInstruction {
+func round(f float64) int64 {
+	return int64(math.Round(f))
+}
+
+func sourceFramesForTimelineDuration(tlDur int64, sourceFPS, timelineFPS float64) int64 {
+	if tlDur <= 0 {
+		return 0
+	}
+	n := int64(math.Ceil(float64(tlDur)*sourceFPS/timelineFPS - floatEpsilon))
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+func deliverableTimelineDuration(srcDur int64, sourceFPS, timelineFPS float64) int64 {
+	if srcDur <= 0 {
+		return 0
+	}
+	n := int64(math.Floor(float64(srcDur)*timelineFPS/sourceFPS + floatEpsilon))
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+func defaultUncutEditInstruction(item *TimelineItem, timelineFPS float64) []EditInstruction {
+	itemFPS := item.SourceFPS
+	if itemFPS <= floatEpsilon {
+		itemFPS = timelineFPS
+	}
+	srcToTlRatio := itemFPS / timelineFPS
+	tlStart := round(item.StartFrame)
+	tlEnd := round(item.EndFrame)
+	tlDur := tlEnd - tlStart
+	if tlDur <= 0 {
+		return []EditInstruction{}
+	}
+	srcStart := round(item.SourceStartFrame * srcToTlRatio)
+	srcEnd := round(item.SourceEndFrame * srcToTlRatio)
+	minSrc := sourceFramesForTimelineDuration(tlDur, itemFPS, timelineFPS)
+	if srcEnd-srcStart < minSrc {
+		srcEnd = srcStart + minSrc
+	}
 	return []EditInstruction{
 		{
-			SourceStartFrame: item.SourceStartFrame,
-			SourceEndFrame:   item.SourceEndFrame,
-			StartFrame:       item.StartFrame,
-			EndFrame:         item.EndFrame,
+			SourceStartFrame: float64(srcStart),
+			SourceEndFrame:   float64(srcEnd),
+			StartFrame:       float64(tlStart),
+			EndFrame:         float64(tlEnd),
 			Enabled:          true,
 		},
 	}
-}
-
-func round(f float64) int64 {
-	return int64(math.Round(f))
 }
 
 func CreateEditsWithOptionalSilence(
@@ -72,6 +111,9 @@ func CreateEditsWithOptionalSilence(
 ) []EditInstruction {
 	const eps = floatEpsilon
 	frameRateRatio := timelineFPS / sourceFPS
+	clipStartInt := round(clipData.StartFrame)
+	clipSrcStartInt := round(clipData.SourceStartFrame)
+	clipSrcEndInt := round(clipData.SourceEndFrame)
 
 	// Cull & clip silences
 	var relevant []SilenceInterval
@@ -87,9 +129,23 @@ func CreateEditsWithOptionalSilence(
 	merged := MergeIntervals(relevant)
 
 	if len(merged) == 0 {
+		tlStart := round(clipData.StartFrame)
+		tlEnd := round(clipData.EndFrame)
+		tlDur := tlEnd - tlStart
+		if tlDur <= 0 {
+			return []EditInstruction{}
+		}
+		srcEnd := clipSrcEndInt
+		minSrc := sourceFramesForTimelineDuration(tlDur, sourceFPS, timelineFPS)
+		if srcEnd-clipSrcStartInt < minSrc {
+			srcEnd = clipSrcStartInt + minSrc
+		}
 		return []EditInstruction{{
-			SourceStartFrame: clipData.SourceStartFrame, SourceEndFrame: clipData.SourceEndFrame,
-			StartFrame: clipData.StartFrame, EndFrame: clipData.EndFrame, Enabled: true,
+			SourceStartFrame: float64(clipSrcStartInt),
+			SourceEndFrame:   float64(srcEnd),
+			StartFrame:       float64(tlStart),
+			EndFrame:         float64(tlEnd),
+			Enabled:          true,
 		}}
 	}
 
@@ -98,30 +154,48 @@ func CreateEditsWithOptionalSilence(
 	sourceCursorF := clipData.SourceStartFrame
 	timelineCursorF := clipData.StartFrame
 
-	// This helper function contains the core logic for creating and validating an edit.
+	// Emits an edit with exact integer timeline and native source frame boundaries.
 	emitEdit := func(srcStart, srcEnd float64, tlStart, tlEnd int64, enabled bool) {
 		timelineDurationFrames := tlEnd - tlStart
 		if timelineDurationFrames <= 0 {
 			return
 		}
 
-		minSourceDuration := math.Ceil(float64(timelineDurationFrames) / frameRateRatio)
-		sourceDuration := srcEnd - srcStart
-		if sourceDuration < minSourceDuration {
-			srcEnd = srcStart + minSourceDuration
+		srcStartInt := round(srcStart)
+		if srcStartInt < clipSrcStartInt {
+			srcStartInt = clipSrcStartInt
 		}
-		if srcEnd > clipData.SourceEndFrame {
-			srcEnd = clipData.SourceEndFrame
+		if srcStartInt >= clipSrcEndInt {
+			return
+		}
+
+		minSourceDuration := sourceFramesForTimelineDuration(timelineDurationFrames, sourceFPS, timelineFPS)
+		srcEndInt := round(srcEnd)
+		if srcEndInt-srcStartInt < minSourceDuration {
+			srcEndInt = srcStartInt + minSourceDuration
+		}
+		if srcEndInt > clipSrcEndInt {
+			srcEndInt = clipSrcEndInt
+			availSrc := srcEndInt - srcStartInt
+			if availSrc <= 0 {
+				return
+			}
+			maxDeliverableTL := deliverableTimelineDuration(availSrc, sourceFPS, timelineFPS)
+			if timelineDurationFrames > maxDeliverableTL {
+				tlEnd = tlStart + maxDeliverableTL
+			}
+		}
+		if tlEnd <= tlStart || srcEndInt <= srcStartInt {
+			return
 		}
 
 		edits = append(edits, EditInstruction{
-			SourceStartFrame: srcStart,
-			SourceEndFrame:   srcEnd,
+			SourceStartFrame: float64(srcStartInt),
+			SourceEndFrame:   float64(srcEndInt),
 			StartFrame:       float64(tlStart),
 			EndFrame:         float64(tlEnd),
 			Enabled:          enabled,
 		})
-
 	}
 
 	for _, sil := range merged {
@@ -194,19 +268,59 @@ func CreateEditsWithOptionalSilence(
 		}
 	}
 
-	// The Final Continuity Pass is also correctly conditional.
+	// Final Continuity Pass: guarantee zero timeline gaps and Resolve-deliverable durations.
 	if keepSilenceSegments {
-		for i := 0; i < len(edits)-1; i++ {
-			edits[i].SourceEndFrame = edits[i+1].SourceStartFrame
-			edits[i].EndFrame = edits[i+1].StartFrame
+		if len(edits) > 0 {
+			for i := range edits {
+				tlOffset := int64(edits[i].StartFrame) - clipStartInt
+				srcStart := clipSrcStartInt + round(float64(tlOffset)*sourceFPS/timelineFPS)
+				if srcStart < clipSrcStartInt {
+					srcStart = clipSrcStartInt
+				}
+				if srcStart > clipSrcEndInt-1 {
+					srcStart = clipSrcEndInt - 1
+				}
+				edits[i].SourceStartFrame = float64(srcStart)
+			}
+			for i := 0; i < len(edits)-1; i++ {
+				edits[i].EndFrame = edits[i+1].StartFrame
+				tlDur := int64(edits[i].EndFrame - edits[i].StartFrame)
+				minSrc := sourceFramesForTimelineDuration(tlDur, sourceFPS, timelineFPS)
+				curSrcStart := int64(edits[i].SourceStartFrame)
+				nextSrcStart := int64(edits[i+1].SourceStartFrame)
+				srcEnd := nextSrcStart
+				if srcEnd-curSrcStart < minSrc {
+					srcEnd = curSrcStart + minSrc
+				}
+				if srcEnd > clipSrcEndInt {
+					srcEnd = clipSrcEndInt
+				}
+				edits[i].SourceEndFrame = float64(srcEnd)
+			}
+			last := &edits[len(edits)-1]
+			last.SourceEndFrame = float64(clipSrcEndInt)
+			avail := int64(last.SourceEndFrame - last.SourceStartFrame)
+			if avail > 0 {
+				maxTL := deliverableTimelineDuration(avail, sourceFPS, timelineFPS)
+				if int64(last.EndFrame-last.StartFrame) > maxTL {
+					last.EndFrame = last.StartFrame + float64(maxTL)
+				}
+			}
+			filtered := edits[:0]
+			for _, e := range edits {
+				if e.EndFrame > e.StartFrame && e.SourceEndFrame > e.SourceStartFrame {
+					filtered = append(filtered, e)
+				}
+			}
+			edits = filtered
 		}
 	} else {
-		for i := 0; i < len(edits)-1; i++ {
-			edits[i+1].StartFrame = edits[i].EndFrame
-			minSrc := math.Ceil((edits[i].EndFrame - edits[i].StartFrame) / frameRateRatio)
-			if (edits[i].SourceEndFrame - edits[i].SourceStartFrame) < minSrc {
-				edits[i].SourceEndFrame = edits[i].SourceStartFrame + minSrc
-			}
+		cursor := round(clipData.StartFrame)
+		for i := range edits {
+			tlDur := int64(edits[i].EndFrame - edits[i].StartFrame)
+			edits[i].StartFrame = float64(cursor)
+			edits[i].EndFrame = float64(cursor + tlDur)
+			cursor += tlDur
 		}
 	}
 
@@ -241,7 +355,7 @@ func (a *App) CalculateAndStoreEditsForTimeline(
 		itemSpecificSilencesInSeconds, silencesFound := allClipSilencesMap[item.ID]
 		if !silencesFound {
 			if len(item.EditInstructions) == 0 {
-				item.EditInstructions = defaultUncutEditInstruction(item)
+				item.EditInstructions = defaultUncutEditInstruction(item, timelineFPS)
 			}
 			continue
 		}
@@ -271,12 +385,14 @@ func (a *App) CalculateAndStoreEditsForTimeline(
 		item.EditInstructions = editInstructions
 	}
 
-	debug_path := "debug_project_data_from_go.json"
-	jsonString, err := json.MarshalIndent(projectData, "", " ")
-	if err != nil {
-		log.Println("Error marshaling project data to JSON:", err)
-		return projectData, err
+	if os.Getenv("HUSHCUT_DEBUG_JSON") == "1" {
+		debug_path := "debug_project_data_from_go.json"
+		jsonString, err := json.MarshalIndent(projectData, "", " ")
+		if err != nil {
+			log.Println("Error marshaling project data to JSON:", err)
+			return projectData, err
+		}
+		os.WriteFile(debug_path, jsonString, 0644)
 	}
-	os.WriteFile(debug_path, jsonString, 0644)
 	return projectData, nil
 }

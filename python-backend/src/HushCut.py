@@ -628,82 +628,122 @@ def populate_nested_clips(input_otio_path: str) -> None:
             playhead_frames += duration_val
 
 
-def find_closest_match(
+def _round_half_up(val: float) -> int:
+    if val >= 0:
+        return int(math.floor(val + 0.5))
+    return -int(math.floor(-val + 0.5))
+
+
+def _source_frames_for_tl_dur(tl_dur: int, source_fps: float, timeline_fps: float) -> int:
+    if tl_dur <= 0:
+        return 0
+    if timeline_fps <= 1e-9 or source_fps <= 1e-9:
+        return max(1, tl_dur)
+    return max(1, int(math.ceil(tl_dur * (source_fps / timeline_fps) - 1e-9)))
+
+
+def _make_native_uncut_instruction(item: TimelineItem, timeline_fps: float) -> EditInstruction:
+    src_fps = item.get("source_fps") or timeline_fps
+    if src_fps < 1e-9:
+        src_fps = timeline_fps
+    tl_start = _round_half_up(item.get("start_frame", 0.0))
+    tl_end = _round_half_up(item.get("end_frame", 0.0))
+    tl_dur = max(0, tl_end - tl_start)
+    src_to_tl = src_fps / timeline_fps if timeline_fps > 1e-9 else 1.0
+    src_start = _round_half_up(item.get("source_start_frame", 0.0) * src_to_tl)
+    raw_src_end = _round_half_up(item.get("source_end_frame", 0.0) * src_to_tl)
+    min_src = _source_frames_for_tl_dur(tl_dur, src_fps, timeline_fps)
+    src_end = max(raw_src_end, src_start + min_src)
+    return {
+        "source_start_frame": float(src_start),
+        "source_end_frame": float(src_end),
+        "start_frame": float(tl_start),
+        "end_frame": float(tl_end),
+        "enabled": True,
+    }
+
+
+def find_exact_otio_matches(
     pd_items: list,
     record_frame: float,
     duration_val: float,
     track_index: int,
-    frame_tolerance: float = 0.5,
-    search_range: int = 5,
+    consumed_indices: Set[int],
 ) -> list:
     """
-    Try to find items that match the record_frame and duration_val approximately.
-    If no exact match within tolerance, find the closest one by scanning ±search_range.
+    Deterministically matches an OTIO clip/stack to unconsumed ProjectData items
+    on `track_index` using exact integer timeline start frame.
     """
-    best_match = None
-    best_distance = float("inf")
+    target_start = _round_half_up(record_frame)
+    exact_matches: List[Tuple[int, Any]] = []
+    best_idx: Optional[int] = None
+    best_dur_diff = float("inf")
 
-    for offset in range(-search_range, search_range + 1):
-        frame_try = record_frame + offset
-        for item in pd_items:
-            if item.get("track_index") != track_index:
-                continue
+    for idx, item in enumerate(pd_items):
+        if idx in consumed_indices:
+            continue
+        if item.get("track_index") != track_index:
+            continue
+        if _round_half_up(item.get("start_frame", -1)) == target_start:
+            dur_diff = abs(item.get("duration", -1) - duration_val)
+            if dur_diff < 0.5:
+                exact_matches.append((idx, item))
+            elif dur_diff < best_dur_diff:
+                best_dur_diff = dur_diff
+                best_idx = idx
 
-            frame_diff = abs(item.get("start_frame", -1) - frame_try)
-            duration_diff = abs(item.get("duration", -1) - duration_val)
-
-            if frame_diff < frame_tolerance and duration_diff < frame_tolerance:
-                return [item]  # Early return on valid match
-
-            # Save closest one in case no good match is found
-            distance = frame_diff + duration_diff
-            if distance < best_distance:
-                best_distance = distance
-                best_match = item
-
-    return [best_match] if best_match else []
+    if exact_matches:
+        for idx, _ in exact_matches:
+            consumed_indices.add(idx)
+        return [it for _, it in exact_matches]
+    if best_idx is not None:
+        consumed_indices.add(best_idx)
+        return [pd_items[best_idx]]
+    return []
 
 
 def process_track_items(
     items: list,
     pd_timeline: Timeline,
     pd_timeline_key: str,
-    timeline_start_rate: int,
+    timeline_start_rate: float,
     timeline_start_frame: float = 0.0,
     max_id: int = 0,
     track_index: int = 0,
 ) -> int:
     """
-    (REVISED) First pass: Iterates through an OTIO track's children to find the
-    corresponding items in the project data and assign the `link_group_id`.
-    Now handles both Clips and Stacks (Compound Clips).
+    First pass: Iterates through an OTIO track's children to deterministically match
+    corresponding items in project data and assign `link_group_id`.
     """
-    FRAME_MATCH_TOLERANCE = 0.5
+    timeline_fps = pd_timeline.get("fps") or timeline_start_rate or 30.0
+    start_scale = (timeline_fps / timeline_start_rate) if (timeline_start_rate and timeline_start_rate > 0) else 1.0
+    tl_start_in_tl_fps = timeline_start_frame * start_scale
     playhead_frames = 0.0
+    consumed_indices: Set[int] = set()
 
     for item in items:
         if not item:
             continue
         item_schema = str(item.get("OTIO_SCHEMA", "")).lower()
-        duration_val = (
-            (item.get("source_range") or {}).get("duration", {}).get("value", 0)
-        )
+        dur_rt = (item.get("source_range") or {}).get("duration", {})
+        duration_val = dur_rt.get("value", 0.0)
+        dur_rate = dur_rt.get("rate")
+        if dur_rate and dur_rate > 0 and timeline_fps > 0:
+            duration_val = duration_val * (timeline_fps / dur_rate)
 
         if "gap" in item_schema:
             playhead_frames += duration_val
             continue
 
-        # MODIFIED: Treat Clips and Stacks the same for finding link IDs.
         if "clip" in item_schema or "stack" in item_schema:
-            record_frame_float = playhead_frames + timeline_start_frame
+            record_frame_float = playhead_frames + tl_start_in_tl_fps
 
-            # Find all project data items that correspond to this OTIO item.
-            # A compound clip will match both its video and audio parts.
-            corresponding_items = find_closest_match(
+            corresponding_items = find_exact_otio_matches(
                 pd_timeline.get(pd_timeline_key, []),
                 record_frame_float,
                 duration_val,
                 track_index,
+                consumed_indices,
             )
 
             if not corresponding_items:
@@ -723,7 +763,6 @@ def process_track_items(
                 f"Processing item '{item.get('name')}' on track {track_index} with link group ID: {link_group_id}"
             )
 
-            # Apply the found link ID to all matching items if present.
             if link_group_id is not None:
                 for corresponding_item in corresponding_items:
                     corresponding_item["link_group_id"] = link_group_id
@@ -860,25 +899,113 @@ def unify_edit_instructions(
     return [(s, e, en) for s, e, en in final_edits if (e - s) >= min_duration_in_frames]
 
 
-def clip_is_uncut(item: TimelineItem) -> bool:
-    if not item.get("edit_instructions"):
+def _unify_timeline_domain_intervals(
+    items: Sequence[TimelineItem], timeline_fps: float
+) -> List[Tuple[float, float, bool]]:
+    """
+    Sweep-line union of edit instructions in the original timeline frame domain,
+    so staggered or differing-FPS linked items align by timeline position rather
+    than raw source frame numbers.
+    """
+    events = []
+    for item in items:
+        edits = item.get("edit_instructions")
+        if not edits:
+            continue
+        src_fps = item.get("source_fps") or timeline_fps
+        if src_fps < 1e-9:
+            src_fps = timeline_fps
+        orig_tl_start = item.get("start_frame", 0.0)
+        orig_src_native = item.get("source_start_frame", 0.0) * (src_fps / timeline_fps)
+        src_to_tl = timeline_fps / src_fps
+
+        for edit in edits:
+            if edit.get("source_start_frame") is not None and edit.get("source_end_frame") is not None:
+                tl_s = orig_tl_start + (edit["source_start_frame"] - orig_src_native) * src_to_tl
+                tl_e = orig_tl_start + (edit["source_end_frame"] - orig_src_native) * src_to_tl
+                is_enabled = edit.get("enabled", True)
+                events.append((tl_s, 1, is_enabled))
+                events.append((tl_e, -1, is_enabled))
+
+    if not events:
+        return []
+
+    events.sort(key=lambda x: (x[0], -x[1]))
+
+    merged_segments = []
+    active_enabled_count = 0
+    active_disabled_count = 0
+    last_frame = events[0][0]
+
+    for frame, type_val, is_enabled in events:
+        if frame - last_frame > 1e-9:
+            is_segment_enabled = active_enabled_count > 0
+            is_segment_active = active_enabled_count > 0 or active_disabled_count > 0
+            if is_segment_active:
+                merged_segments.append((last_frame, frame, is_segment_enabled))
+
+        if type_val == 1:
+            if is_enabled:
+                active_enabled_count += 1
+            else:
+                active_disabled_count += 1
+        else:
+            if is_enabled:
+                active_enabled_count -= 1
+            else:
+                active_disabled_count -= 1
+        last_frame = frame
+
+    if not merged_segments:
+        return []
+
+    final_edits = []
+    current_start, current_end, current_enabled = merged_segments[0]
+    for next_start, next_end, next_enabled in merged_segments[1:]:
+        if abs(next_start - current_end) < 1e-9 and next_enabled == current_enabled:
+            current_end = next_end
+        else:
+            final_edits.append((current_start, current_end, current_enabled))
+            current_start, current_end, current_enabled = next_start, next_end, next_enabled
+    final_edits.append((current_start, current_end, current_enabled))
+
+    return [(s, e, en) for s, e, en in final_edits if (e - s) >= 1.0 - 1e-6]
+
+
+def clip_is_uncut(item: TimelineItem, timeline_fps: Optional[float] = None) -> bool:
+    edits = item.get("edit_instructions")
+    if not edits:
         return True
-    if len(item["edit_instructions"]) != 1:
+    if len(edits) != 1:
         return False
-    # check if the only edit instruction is a full clip
-    edit_instruction = item["edit_instructions"][0]
+    edit_instruction = edits[0]
     if edit_instruction.get("enabled", True) is False:
         return False
-    TOLERANCE = 0.01
-    if (
-        abs(edit_instruction.get("start_frame", 0) - item.get("start_frame", 0)) < TOLERANCE
-        and abs(edit_instruction.get("end_frame", 0) - item.get("end_frame", 0)) < TOLERANCE
-        and abs(edit_instruction.get("source_start_frame", 0) - item.get("source_start_frame", 0))
-        < TOLERANCE
-        and abs(edit_instruction.get("source_end_frame", 0) - item.get("source_end_frame", 0))
-        < TOLERANCE
-    ):
-        return True
+
+    tl_fps = timeline_fps
+    if not tl_fps or tl_fps < 1e-9:
+        tl_fps = (PROJECT_DATA or {}).get("timeline", {}).get("fps") or item.get("source_fps") or 30.0
+    src_fps = item.get("source_fps") or tl_fps
+    if src_fps < 1e-9:
+        src_fps = tl_fps
+
+    tl_start = _round_half_up(item.get("start_frame", 0.0))
+    tl_end = _round_half_up(item.get("end_frame", 0.0))
+    tl_dur = max(0, tl_end - tl_start)
+    src_to_tl = src_fps / tl_fps
+    expected_src_start = _round_half_up(item.get("source_start_frame", 0.0) * src_to_tl)
+    expected_src_end = _round_half_up(item.get("source_end_frame", 0.0) * src_to_tl)
+    min_src = _source_frames_for_tl_dur(tl_dur, src_fps, tl_fps)
+    expected_src_end_max = max(expected_src_end, expected_src_start + min_src)
+
+    e_tl_start = _round_half_up(edit_instruction.get("start_frame", 0.0))
+    e_tl_end = _round_half_up(edit_instruction.get("end_frame", 0.0))
+    e_src_start = edit_instruction.get("source_start_frame", 0.0)
+    e_src_end = edit_instruction.get("source_end_frame", 0.0)
+
+    if e_tl_start == tl_start and e_tl_end == tl_end and abs(e_src_start - expected_src_start) <= 1.0:
+        if abs(e_src_end - expected_src_end) <= 1.0 or abs(e_src_end - expected_src_end_max) <= 1.0:
+            return True
 
     return False
 
@@ -890,8 +1017,8 @@ def are_edits_equivalent(item1: TimelineItem, item2: TimelineItem) -> bool:
         return False
     for e1, e2 in zip(edits1, edits2):
         if (
-            abs(e1.get("start_frame", 0) - e2.get("start_frame", 0)) > 0.01
-            or abs(e1.get("end_frame", 0) - e2.get("end_frame", 0)) > 0.01
+            _round_half_up(e1.get("start_frame", 0)) != _round_half_up(e2.get("start_frame", 0))
+            or _round_half_up(e1.get("end_frame", 0)) != _round_half_up(e2.get("end_frame", 0))
             or e1.get("enabled", True) != e2.get("enabled", True)
         ):
             return False
@@ -901,8 +1028,8 @@ def are_edits_equivalent(item1: TimelineItem, item2: TimelineItem) -> bool:
 def unify_linked_items_in_project_data(input_otio_path: str) -> None:
     """
     Reads an OTIO file to find linked clips, unifies their edit instructions
-    by converting to a common frame rate domain, and overwrites the project data,
-    retaining the original logic structure but with correct FPS conversions.
+    with exact integer timeline/source boundaries, and preserves uncut linked
+    groups so linked video and audio never drift or lose links.
     """
     global PROJECT_DATA
     project_data = PROJECT_DATA
@@ -927,7 +1054,6 @@ def unify_linked_items_in_project_data(input_otio_path: str) -> None:
         logging.error(f"Failed to read or parse OTIO file at {input_otio_path}: {e}")
         return
 
-    # The following block populates the project data from the OTIO file.
     max_link_group_id = 0
     track_type_counters = {"video": 0, "audio": 0, "subtitle": 0}
     timeline_rate = otio_data.get("global_start_time", {}).get("rate", 24)
@@ -963,20 +1089,28 @@ def unify_linked_items_in_project_data(input_otio_path: str) -> None:
         if link_group_id is not None:
             items_by_link_group.setdefault(link_group_id, []).append(item)
 
-    # Note: Unlinked items (link_group_id is None) are left untouched and are NOT grouped.
+    # Note: Unlinked items (link_group_id is None) are left untouched here.
 
-    # Main processing loop with unification logic
     for link_id, group_items in items_by_link_group.items():
         if len(group_items) <= 1:
             continue
 
         edited_items = [
             item for item in group_items
-            if item.get("edit_instructions") and not clip_is_uncut(item)
+            if item.get("edit_instructions") and not clip_is_uncut(item, timeline_fps)
         ]
 
+        # Uncut linked group: ensure EVERY linked member (e.g., video paired with uncut audio)
+        # has its exact native uncut EditInstruction so video is never dropped.
         if not edited_items:
-            logging.info(f"Group {link_id} has no cuts to unify. Skipping.")
+            has_any_inst = any(item.get("edit_instructions") for item in group_items)
+            if has_any_inst:
+                for item in group_items:
+                    if not item.get("edit_instructions") or clip_is_uncut(item, timeline_fps):
+                        item["edit_instructions"] = [_make_native_uncut_instruction(item, timeline_fps)]
+                logging.info(f"Group {link_id}: Normalized uncut linked group across {len(group_items)} items.")
+            else:
+                logging.info(f"Group {link_id} has no edits to unify. Skipping.")
             continue
 
         is_keep_silence = any(
@@ -986,13 +1120,13 @@ def unify_linked_items_in_project_data(input_otio_path: str) -> None:
         )
 
         # Case 1: Simple Inheritance (only 1 item has cuts, or all cut items have equivalent edits).
-        # We preserve the existing edits perfectly.
         if len(edited_items) <= 1 or all(are_edits_equivalent(edited_items[0], it) for it in edited_items[1:]):
             template_item = edited_items[0]
             template_instructions = template_item["edit_instructions"]
-            template_fps = template_item.get("source_fps", project_fps)
+            template_fps = template_item.get("source_fps") or project_fps
             if template_fps < 1e-9:
                 template_fps = project_fps
+            template_orig_src_native = template_item.get("source_start_frame", 0.0) * (template_fps / timeline_fps)
 
             logging.info(
                 f"Group {link_id}: Applying template edits from item '{template_item['id']}'."
@@ -1003,31 +1137,43 @@ def unify_linked_items_in_project_data(input_otio_path: str) -> None:
                     continue
 
                 new_instructions = []
-                target_fps = target_item.get("source_fps", project_fps)
+                target_fps = target_item.get("source_fps") or project_fps
                 if target_fps < 1e-9:
                     target_fps = project_fps
+                target_orig_src_native = target_item.get("source_start_frame", 0.0) * (target_fps / timeline_fps)
+                stagger_sec = (template_item.get("start_frame", 0.0) - target_item.get("start_frame", 0.0)) / timeline_fps
 
                 for inst in template_instructions:
-                    start_sec = inst["source_start_frame"] / template_fps
-                    end_sec = inst["source_end_frame"] / template_fps
+                    tl_start = _round_half_up(inst["start_frame"])
+                    tl_end = _round_half_up(inst["end_frame"])
+                    tl_dur = tl_end - tl_start
+                    if tl_dur <= 0:
+                        continue
 
-                    new_src_start = start_sec * target_fps
-                    new_src_end = end_sec * target_fps
+                    rel_start_sec = (inst["source_start_frame"] - template_orig_src_native) / template_fps
+                    new_src_start = _round_half_up(target_orig_src_native + (rel_start_sec + stagger_sec) * target_fps)
+                    min_src = _source_frames_for_tl_dur(tl_dur, target_fps, timeline_fps)
+                    new_src_end = new_src_start + min_src
 
                     new_instructions.append(
                         {
-                            "source_start_frame": new_src_start,
-                            "source_end_frame": new_src_end,
-                            "start_frame": inst["start_frame"],
-                            "end_frame": inst["end_frame"],
+                            "source_start_frame": float(new_src_start),
+                            "source_end_frame": float(new_src_end),
+                            "start_frame": float(tl_start),
+                            "end_frame": float(tl_end),
                             "enabled": inst.get("enabled", True),
                         }
                     )
 
                 if is_keep_silence:
                     for i in range(len(new_instructions) - 1):
-                        new_instructions[i]["source_end_frame"] = new_instructions[i + 1]["source_start_frame"]
                         new_instructions[i]["end_frame"] = new_instructions[i + 1]["start_frame"]
+                        new_instructions[i]["source_end_frame"] = new_instructions[i + 1]["source_start_frame"]
+                        tl_dur = int(new_instructions[i]["end_frame"] - new_instructions[i]["start_frame"])
+                        min_src = _source_frames_for_tl_dur(tl_dur, target_fps, timeline_fps)
+                        if int(new_instructions[i]["source_end_frame"] - new_instructions[i]["source_start_frame"]) < min_src:
+                            adj = int(new_instructions[i]["source_start_frame"]) + min_src
+                            new_instructions[i]["source_end_frame"] = float(adj)
 
                 target_item["edit_instructions"] = new_instructions
                 logging.info(
@@ -1040,9 +1186,7 @@ def unify_linked_items_in_project_data(input_otio_path: str) -> None:
                 f"Group {link_id}: Found {len(edited_items)} items with conflicting edits. "
                 "Performing complex merge."
             )
-            unified_edits_proj_domain = unify_edit_instructions(
-                edited_items, project_fps
-            )
+            unified_tl_intervals = _unify_timeline_domain_intervals(edited_items, timeline_fps)
 
             group_timeline_anchor = min(
                 (item.get("start_frame", float("inf")) for item in group_items),
@@ -1050,54 +1194,49 @@ def unify_linked_items_in_project_data(input_otio_path: str) -> None:
             )
 
             final_timeline_segments = []
-            timeline_playhead = float(round(group_timeline_anchor))
-            proj_to_timeline_ratio = timeline_fps / project_fps
+            timeline_playhead = _round_half_up(group_timeline_anchor)
 
-            for proj_start, proj_end, is_enabled in unified_edits_proj_domain:
+            for orig_tl_s, orig_tl_e, is_enabled in unified_tl_intervals:
                 if not is_keep_silence and not is_enabled:
                     continue
 
-                proj_duration = proj_end - proj_start
-                timeline_duration_float = proj_duration * proj_to_timeline_ratio
-                if timeline_duration_float < 1.0:
+                seg_dur = _round_half_up(orig_tl_e - orig_tl_s)
+                if seg_dur < 1:
                     continue
 
-                timeline_start = round(timeline_playhead)
-                timeline_end = round(timeline_playhead + timeline_duration_float)
-                if timeline_end <= timeline_start:
-                    timeline_end = timeline_start + 1
+                tl_start = timeline_playhead
+                tl_end = timeline_playhead + seg_dur
 
                 final_timeline_segments.append(
                     {
-                        "proj_start": proj_start,
-                        "proj_end": proj_end,
-                        "tl_start": float(timeline_start),
-                        "tl_end": float(timeline_end),
+                        "orig_tl_start": orig_tl_s,
+                        "orig_tl_end": orig_tl_e,
+                        "tl_start": float(tl_start),
+                        "tl_end": float(tl_end),
                         "enabled": is_enabled,
                     }
                 )
-                timeline_playhead = float(timeline_end)
+                timeline_playhead = tl_end
 
             for item in group_items:
                 new_edit_instructions = []
-                source_fps = item.get("source_fps", project_fps)
+                source_fps = item.get("source_fps") or project_fps
                 if source_fps < 1e-9:
                     source_fps = project_fps
-                proj_to_src_ratio = source_fps / project_fps
+                orig_src_native = item.get("source_start_frame", 0.0) * (source_fps / timeline_fps)
+                item_orig_tl_start = item.get("start_frame", 0.0)
 
                 for segment in final_timeline_segments:
-                    source_start = segment["proj_start"] * proj_to_src_ratio
-                    source_end = segment["proj_end"] * proj_to_src_ratio
-                    if not is_keep_silence:
-                        tl_dur = segment["tl_end"] - segment["tl_start"]
-                        min_src = math.ceil(tl_dur * (source_fps / timeline_fps))
-                        if (source_end - source_start) < min_src:
-                            source_end = source_start + min_src
+                    tl_dur = int(segment["tl_end"] - segment["tl_start"])
+                    rel_sec = (segment["orig_tl_start"] - item_orig_tl_start) / timeline_fps
+                    source_start = _round_half_up(orig_src_native + rel_sec * source_fps)
+                    min_src = _source_frames_for_tl_dur(tl_dur, source_fps, timeline_fps)
+                    source_end = source_start + min_src
 
                     new_edit_instructions.append(
                         {
-                            "source_start_frame": source_start,
-                            "source_end_frame": source_end,
+                            "source_start_frame": float(source_start),
+                            "source_end_frame": float(source_end),
                             "start_frame": segment["tl_start"],
                             "end_frame": segment["tl_end"],
                             "enabled": segment["enabled"],
@@ -1106,8 +1245,13 @@ def unify_linked_items_in_project_data(input_otio_path: str) -> None:
 
                 if is_keep_silence:
                     for i in range(len(new_edit_instructions) - 1):
-                        new_edit_instructions[i]["source_end_frame"] = new_edit_instructions[i + 1]["source_start_frame"]
                         new_edit_instructions[i]["end_frame"] = new_edit_instructions[i + 1]["start_frame"]
+                        new_edit_instructions[i]["source_end_frame"] = new_edit_instructions[i + 1]["source_start_frame"]
+                        tl_dur = int(new_edit_instructions[i]["end_frame"] - new_edit_instructions[i]["start_frame"])
+                        min_src = _source_frames_for_tl_dur(tl_dur, source_fps, timeline_fps)
+                        if int(new_edit_instructions[i]["source_end_frame"] - new_edit_instructions[i]["source_start_frame"]) < min_src:
+                            adj = int(new_edit_instructions[i]["source_start_frame"]) + min_src
+                            new_edit_instructions[i]["source_end_frame"] = float(adj)
 
                 item["edit_instructions"] = new_edit_instructions
                 logging.info(
@@ -1518,87 +1662,41 @@ def _verify_timeline_state(
     timeline: Any, expected_clips: List[Dict], attempt_num: int
 ) -> bool:
     """
-    Verifies that the clips on the timeline match the expected state,
-    allowing for small offsets (±5 frames) and tolerating some unexpected clips.
-
-    Args:
-        timeline: The DaVinci Resolve timeline object.
-        expected_clips: A list of clip info dictionaries that were intended to be appended.
-
-    Returns:
-        True if the timeline state is reasonably correct, False otherwise.
+    Verifies that every expected clip landed on the timeline at its exact
+    integer timeline frame on the expected mediaType and trackIndex (0-frame tolerance).
     """
     print("Verifying timeline state...")
     TRACKER.update_task_progress("verify", 1.0, message="Verifying")
 
-    # Tolerance in frames for fuzzy matching
-    MAX_FRAME_TOLERANCE = 1
-
-    # Build expected cut list
     expected_cuts = Counter()
     for clip in expected_clips:
-        key = (clip["mediaType"], clip["trackIndex"], int(clip["recordFrame"]))
+        key = (clip["mediaType"], clip["trackIndex"], _round_half_up(clip["recordFrame"]))
         expected_cuts[key] += 1
 
-    # Get actual items from the timeline
     actual_video_items = get_items_by_tracktype("video", timeline)
     actual_audio_items = get_items_by_tracktype("audio", timeline)
-    actual_items = actual_video_items + actual_audio_items
-
-    # Build list of actual clip keys for fuzzy matching
-    actual_clips = defaultdict(list)
-    for item in actual_items:
+    actual_counts = Counter()
+    for item in actual_video_items + actual_audio_items:
         media_type = 1 if item["track_type"] == "video" else 2
-        actual_clips[(media_type, item["track_index"])].append(int(item["start_frame"]))
+        actual_counts[(media_type, item["track_index"], _round_half_up(item["start_frame"]))] += 1
 
-    matched = Counter()
-
-    for (media_type, track_index, expected_frame), count in expected_cuts.items():
-        actual_frames = actual_clips.get((media_type, track_index), [])
-        unmatched = actual_frames.copy()
-
-        for _ in range(count):
-            # Find the closest actual frame to the expected one
-            best_match = None
-            best_diff = float("inf")
-
-            for frame in unmatched:
-                diff = abs(frame - expected_frame)
-                if diff <= MAX_FRAME_TOLERANCE and diff < best_diff:
-                    best_match = frame
-                    best_diff = diff
-
-            if best_match is not None:
-                unmatched.remove(best_match)
-                matched[(media_type, track_index, expected_frame)] += 1
-                if best_diff > 0:
-                    print(
-                        f"  - Fuzzy match on {['video', 'audio'][media_type - 1]} track {track_index} at frame {expected_frame} (matched frame {best_match})"
-                    )
-            else:
-                # No suitable match found
-                continue
-
-    # Determine what's missing
     missing = []
     for key, count in expected_cuts.items():
-        found = matched.get(key, 0)
+        found = actual_counts.get(key, 0)
         if found < count:
             missing.append((key, count - found))
 
     if not missing:
-        print(
-            "  - Verification successful. All expected clips were found (with fuzzy tolerance)."
-        )
+        print("  - Verification successful. All expected clips matched exact integer frames.")
         return True
-    else:
-        print("  - Verification FAILED. The following clips are missing:")
-        for (media_type, track_index, frame), count in missing:
-            track_type = "video" if media_type == 1 else "audio"
-            print(
-                f"    - Missing {count} clip(s) on {track_type} track {track_index} at frame {frame}"
-            )
-        return False
+
+    print("  - Verification FAILED. The following clips are missing:")
+    for (media_type, track_index, frame), count in missing:
+        track_type = "video" if media_type == 1 else "audio"
+        print(
+            f"    - Missing {count} clip(s) on {track_type} track {track_index} at frame {frame}"
+        )
+    return False
 
 
 def generate_uuid_from_nested_clips(
@@ -2266,23 +2364,30 @@ def _append_clips_to_timeline(
     grouped_clips: Dict[Tuple[int, int], List[AppendedClipInfo]] = {}
 
     for item in timeline_items:
-        if tl_needs_clearing and clip_is_uncut(item):
+        if tl_needs_clearing and clip_is_uncut(item, timeline_fps):
             print(
                 f"Skipping uncut item '{item.get('name')}' from appending on cleared timeline."
             )
             continue
 
+        edits_to_append = item.get("edit_instructions") or []
+        if not tl_needs_clearing and not edits_to_append:
+            edits_to_append = [_make_native_uncut_instruction(item, timeline_fps)]
+
         link_id = item.get("link_group_id")
         if link_id is None:
             link_id = f"unlinked_{item.get('id', id(item))}"
         media_type = 1 if item["track_type"] == "video" else 2
-        for i, edit in enumerate(item.get("edit_instructions") or []):
-            record_frame = edit.get("start_frame", 0)
-            end_frame = edit.get("end_frame", 0)
+        for edit in edits_to_append:
+            record_frame = _round_half_up(edit.get("start_frame", 0))
+            end_frame = _round_half_up(edit.get("end_frame", 0))
             duration_frames = end_frame - record_frame
             if duration_frames < 1:
                 continue
-            source_start = edit.get("source_start_frame", 0)
+            source_start = _round_half_up(edit.get("source_start_frame", 0))
+            source_end = _round_half_up(edit.get("source_end_frame", 0))
+            if source_end <= source_start:
+                continue
 
             if not item.get("bmd_mpi"):
                 item["bmd_mpi"] = item["bmd_item"].GetMediaPoolItem()
@@ -2290,12 +2395,12 @@ def _append_clips_to_timeline(
             clip_info_for_api: Dict = {
                 "mediaPoolItem": item["bmd_mpi"],
                 "startFrame": source_start,
-                "endFrame": edit["source_end_frame"],
+                "endFrame": source_end,
                 "recordFrame": record_frame,
                 "trackIndex": item["track_index"],
                 "mediaType": media_type,
             }
-            link_key = (link_id, i)
+            link_key = (link_id, record_frame)
             appended_clip: AppendedClipInfo = {
                 "clip_info": clip_info_for_api,
                 "link_key": link_key,
@@ -2426,25 +2531,27 @@ def _append_clips_to_timeline(
         if spillover_items:
             timeline.DeleteClips(spillover_items)
 
-        # Remap target items to desired channel
+        # Remap target items to desired channel using exact integer start frame
+        target_by_start: Dict[int, Any] = {}
+        for it in new_target_items:
+            target_by_start[_round_half_up(it.GetStart(True))] = it
         for c in clips_for_track:
-            rf = int(round(c["clip_info"]["recordFrame"]))
-            for it in new_target_items:
-                if abs(int(round(it.GetStart())) - rf) <= 1:
-                    mapping_str = c.get("source_audio_mapping")
-                    if not mapping_str:
-                        ch = (c.get("target_channel") or 0) + 1
-                        mapping_str = json.dumps({
-                            "track_mapping": {
-                                "1": {
-                                    "channel_idx": [ch],
-                                    "type": "mono",
-                                    "mute": False,
-                                }
+            rf = _round_half_up(c["clip_info"]["recordFrame"])
+            it = target_by_start.get(rf)
+            if it is not None:
+                mapping_str = c.get("source_audio_mapping")
+                if not mapping_str:
+                    ch = (c.get("target_channel") or 0) + 1
+                    mapping_str = json.dumps({
+                        "track_mapping": {
+                            "1": {
+                                "channel_idx": [ch],
+                                "type": "mono",
+                                "mute": False,
                             }
-                        })
-                    it.SetSourceAudioChannelMapping(mapping_str)
-                    break
+                        }
+                    })
+                it.SetSourceAudioChannelMapping(mapping_str)
 
     return all_processed_clips, appended_bmd_items
 
@@ -2604,7 +2711,7 @@ def append_and_link_timeline_items(
                 )
                 continue
 
-            if clip_is_uncut(item):
+            if clip_is_uncut(item, project_data["timeline"]["fps"]):
                 print(f"Skipping uncut item '{item.get('name')}' with no edits.")
                 continue
 
@@ -2678,43 +2785,21 @@ def append_and_link_timeline_items(
                     f"Identified {len(auto_linked_keys)} auto-linked groups."
                 )
 
-            # Build expected clips map by track for robust fuzzy-tolerance matching
-            link_key_lookup: Dict[Tuple[Optional[int], int, int], Tuple[int, int]] = {}
-            expected_by_track: Dict[Tuple[Optional[int], int], List[AppendedClipInfo]] = defaultdict(list)
+            # Build exact deterministic lookup map by (mediaType, trackIndex, recordFrame)
+            exact_lookup: Dict[Tuple[Optional[int], int, int], AppendedClipInfo] = {}
             for appended_clip in processed_clips:
-                clip_info, link_key = (
-                    appended_clip["clip_info"],
-                    appended_clip["link_key"],
-                )
+                clip_info = appended_clip["clip_info"]
                 mt = clip_info.get("mediaType")
                 ti = clip_info["trackIndex"]
-                rf = int(round(clip_info["recordFrame"]))
-                lookup_key = (mt, ti, rf)
-                link_key_lookup[lookup_key] = link_key
-                expected_by_track[(mt, ti)].append(appended_clip)
+                rf = _round_half_up(clip_info["recordFrame"])
+                exact_lookup[(mt, ti, rf)] = appended_clip
 
             actual_items: list[TimelineItem] = []
             actual_items.extend(get_items_by_tracktype("video", TIMELINE))
             actual_items.extend(get_items_by_tracktype("audio", TIMELINE))
 
-            # Helper for robust lookup with +-2 frame tolerance to guard against floating-point rounding
             def get_matching_appended_clip(media_type: int, track_index: int, actual_start: float) -> Optional[AppendedClipInfo]:
-                actual_frame = int(round(actual_start))
-                exact_key = (media_type, track_index, actual_frame)
-                if exact_key in link_key_lookup:
-                    for c in expected_by_track.get((media_type, track_index), []):
-                        if int(round(c["clip_info"]["recordFrame"])) == actual_frame:
-                            return c
-                # Fuzzy match within +-2 frames
-                best_cand = None
-                best_diff = float("inf")
-                for cand in expected_by_track.get((media_type, track_index), []):
-                    exp_frame = int(round(cand["clip_info"]["recordFrame"]))
-                    diff = abs(actual_frame - exp_frame)
-                    if diff <= 2 and diff < best_diff:
-                        best_diff = diff
-                        best_cand = cand
-                return best_cand
+                return exact_lookup.get((media_type, track_index, _round_half_up(actual_start)))
 
             disabled_count = 0
             for item_dict in actual_items:
