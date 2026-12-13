@@ -302,7 +302,7 @@ const AudioClip = memo(({ clip, index, isSelected, onClipClick, disabled, fps, a
       <div className={cn(
         "flex flex-col shrink-0 max-w-44 min-w-24 w-full",
       )}>
-        <div className="flex justify-start items-center text-xs text-zinc-500 font-mono pr-2 pb-1 [@media(max-height:800px)]:pb-0.5 space-x-2">
+        <div className="flex justify-start items-center text-xs text-zinc-500 font-mono pr-2 pb-1 [@media(max-height:660px)]:pb-0.5 space-x-2">
           <span className={cn(bypassed ? "text-stone-500" : "text-stone-200", " p-1 rounded-xs border flex items-center")}>{index}</span>
           <span className="flex items-center gap-1 text-[0.6rem]">{frameToTimecode(clip.start_frame, fps)}</span>
           <span className="flex items-center gap-1">
@@ -318,7 +318,7 @@ const AudioClip = memo(({ clip, index, isSelected, onClipClick, disabled, fps, a
             disabled={disabled}
             className={cn(
               "group",
-              "h-20 [@media(max-height:800px)]:h-16 text-left rounded-sm transition-all duration-150 ease-in-out overflow-hidden relative",
+              "h-20 [@media(max-height:660px)]:h-16 text-left rounded-sm transition-all duration-150 ease-in-out overflow-hidden relative",
               "focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-400",
               "border",
               "w-full",
@@ -363,7 +363,7 @@ const AudioClip = memo(({ clip, index, isSelected, onClipClick, disabled, fps, a
             </div>
 
             <div className={cn(
-              "absolute inset-0 flex items-center justify-center  p-1 bottom-6 [@media(max-height:800px)]:bottom-5",
+              "absolute inset-0 flex items-center justify-center  p-1 bottom-6 [@media(max-height:660px)]:bottom-5",
               bypassed ? "text-gray-600/50" : "text-teal-600",
               isLoading && "animate-pulse")
             }>
@@ -378,7 +378,7 @@ const AudioClip = memo(({ clip, index, isSelected, onClipClick, disabled, fps, a
             </div>
             <div className={cn(
               bypassed ? "opacity-35" : "opacity-100",
-              "relative z-10 h-full flex flex-col justify-end p-2 pb-[0.450rem] [@media(max-height:800px)]:p-1.5 [@media(max-height:800px)]:pb-1 bg-linear-to-t from-black/50 via-black/20 to-transparent"
+              "relative z-10 h-full flex flex-col justify-end p-2 pb-[0.450rem] [@media(max-height:660px)]:p-1.5 [@media(max-height:660px)]:pb-1 bg-linear-to-t from-black/50 via-black/20 to-transparent"
             )}>
               <div className="flex items-center space-x-1.5">
                 {clip.is_linked_group ? (
@@ -688,11 +688,11 @@ const _ClipSelector: React.FC<FileSelectorProps> = ({
   const allClipIds = useMemo(() => displayClips.map((clip) => clip.id), [displayClips]);
 
   return (
-    <ScrollArea ref={scrollAreaRef} className={cn("w-full whitespace-nowrap pb-4 overflow-visible", className)}>
+    <ScrollArea ref={scrollAreaRef} className={cn("w-full whitespace-nowrap pb-3 [@media(max-height:660px)]:pb-2 overflow-visible", className)}>
       <div
         className={cn(
           "relative h-28",
-          "[@media(max-height:800px)]:h-26"
+          "[@media(max-height:660px)]:h-23"
         )}
         style={{
           width: `${columnVirtualizer.getTotalSize()}px`,

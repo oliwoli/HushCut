@@ -975,7 +975,7 @@ function AppContent() {
                 </div>
               )}
               <div className="flex flex-col flex-1 space-y-1 px-3 grow min-h-0 py-2">
-                <div className="flex flex-row space-x-1 items-start flex-1 min-h-50 max-h-150">
+                <div className="flex flex-row space-x-1 items-start flex-1 min-h-48">
                   {currentActiveClip && projectDataRef.current?.timeline && (
                     <div className="flex w-min h-full">
                       <ThresholdControl key={currentClipId} />
@@ -1009,9 +1009,9 @@ function AppContent() {
                     )}
                   </div>
                 </div>
-                <div className="w-full px-1 pb-5 bg-[#212126] rounded-2xl rounded-tr-[3px] border shadow-xl h-min flex flex-col mx-auto">
-                  <div className="p-2 md:p-5 flex flex-wrap items-start gap-x-10 gap-y-2 justify-between grow">
-                    <div className="flex flex-wrap gap-x-4 gap-y-2 flex-1 max-w-2xl">
+                <div className="w-full shrink-0 bg-[#212126] rounded-2xl rounded-tr-[3px] border shadow-xl flex flex-col mx-auto">
+                  <div className="w-full max-w-[52rem] mx-auto px-3 py-3 md:px-5 md:py-4 flex flex-col md:flex-row md:flex-nowrap md:items-center justify-between gap-x-6 lg:gap-x-10 gap-y-3">
+                    <div className="flex-1 min-w-0 md:max-w-md">
                       <SilenceControls
                         key={currentClipId}
                         displayClips={displayClips}
@@ -1020,7 +1020,7 @@ function AppContent() {
                     </div>
                     {projectDataRef.current &&
                       projectDataRef.current.timeline?.audio_track_items?.length > 0 && (
-                        <div className="pt-5 pr-5 pl-5 [@media(width>=45rem)]:pl-0 flex gap-4 [@media(width>=45rem)]:w-min [@media(width>=45rem)]:flex-col-reverse [@media(width>=45rem)]:justify-start w-full justify-between">
+                        <div className="flex flex-row items-center justify-between gap-3 w-full pt-2 border-t border-zinc-800/70 md:flex-col-reverse md:items-stretch md:justify-center md:w-auto md:shrink-0 md:pt-0 md:border-t-0 md:gap-3">
                           <DavinciSettings />
                           <RemoveSilencesButton
                             projectData={projectDataRef.current}

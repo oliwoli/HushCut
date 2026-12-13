@@ -15,7 +15,7 @@ import { Separator } from "@radix-ui/react-context-menu";
 import SliderZag from "./components/ui/sliderZag";
 import { clamp, cn } from "./lib/utils";
 import { toast } from "sonner";
-import { useUiStore } from "./stores/uiStore";
+import { useUiStore, type KnobDragDirection } from "./stores/uiStore";
 import { useGlobalStore } from "./stores/clipStore";
 import { SquareMinusIcon, SquarePlusIcon } from "lucide-react";
 
@@ -32,9 +32,11 @@ export const SettingsDialog = ({ open, onOpenChange }: SettingsDialogProps) => {
     const [cleanupThreshold, setCleanupThreshold] = useState(14);
     const [enableCleanup, setEnableCleanup] = useState(true);
     const [autoAdvanceClip, setAutoAdvanceClip] = useState(false);
+    const [knobDragDirection, setKnobDragDirection] = useState<KnobDragDirection>('horizontal');
 
     const currUiScale = useUiStore((s) => s.uiScale);
     const setUiScale = useUiStore((s) => s.setUiScale);
+    const setGlobalKnobDragDirection = useUiStore((s) => s.setKnobDragDirection);
     const setGlobalAutoAdvance = useGlobalStore((s) => s.setAutoAdvanceClip);
 
     useEffect(() => {
@@ -47,6 +49,9 @@ export const SettingsDialog = ({ open, onOpenChange }: SettingsDialogProps) => {
                 const advance = settings.autoAdvanceClip !== undefined ? Boolean(settings.autoAdvanceClip) : false;
                 setAutoAdvanceClip(advance);
                 setGlobalAutoAdvance(advance);
+                const dir: KnobDragDirection = settings.knobDragDirection === 'vertical' ? 'vertical' : 'horizontal';
+                setKnobDragDirection(dir);
+                setGlobalKnobDragDirection(dir);
             });
             setInternalOpen(true);
             setDialogOpacity(1);
@@ -58,7 +63,7 @@ export const SettingsDialog = ({ open, onOpenChange }: SettingsDialogProps) => {
 
             return () => clearTimeout(fadeOutTimer);
         }
-    }, [open, setGlobalAutoAdvance]);
+    }, [open, setGlobalAutoAdvance, setGlobalKnobDragDirection, setUiScale]);
 
 
     useEffect(() => {
@@ -67,8 +72,10 @@ export const SettingsDialog = ({ open, onOpenChange }: SettingsDialogProps) => {
             if (settings.autoAdvanceClip !== undefined) {
                 setGlobalAutoAdvance(Boolean(settings.autoAdvanceClip));
             }
+            const dir: KnobDragDirection = settings.knobDragDirection === 'vertical' ? 'vertical' : 'horizontal';
+            setGlobalKnobDragDirection(dir);
         });
-    }, [setGlobalAutoAdvance]);
+    }, [setGlobalAutoAdvance, setGlobalKnobDragDirection, setUiScale]);
 
     const handleSelectFolder = async () => {
         const path = await SelectDirectory();
@@ -84,8 +91,10 @@ export const SettingsDialog = ({ open, onOpenChange }: SettingsDialogProps) => {
             enableCleanup,
             uiScale: currUiScale,
             autoAdvanceClip,
+            knobDragDirection,
         }).then(() => {
             setGlobalAutoAdvance(autoAdvanceClip);
+            setGlobalKnobDragDirection(knobDragDirection);
             onOpenChange(false);
         });
         toast.success("Your settings have been saved.")
@@ -162,6 +171,37 @@ export const SettingsDialog = ({ open, onOpenChange }: SettingsDialogProps) => {
                                 {currUiScale}
                                 <SquarePlusIcon className="w-5" onClick={zoomIn} />
                             </div>
+                        </div>
+
+                        <Separator className="h-px w-full bg-gray-700 my-2" />
+
+                        {/* KNOB DRAG DIRECTION */}
+                        <div className="flex flex-col gap-1.5">
+                            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                                <Label className="text-right text-muted-foreground w-24 shrink-0">
+                                    Knob Drag
+                                </Label>
+                                <div className="inline-flex rounded-md border border-zinc-700 bg-zinc-900/70 p-0.5">
+                                    {(['horizontal', 'vertical'] as const).map((dir) => (
+                                        <button
+                                            key={dir}
+                                            type="button"
+                                            onClick={() => setKnobDragDirection(dir)}
+                                            className={cn(
+                                                "px-3 py-1 text-xs rounded-sm capitalize transition-colors cursor-pointer",
+                                                knobDragDirection === dir
+                                                    ? "bg-teal-700 text-white font-medium"
+                                                    : "text-zinc-400 hover:text-zinc-200"
+                                            )}
+                                        >
+                                            {dir}
+                                        </button>
+                                    ))}
+                                </div>
+                            </div>
+                            <p className="text-zinc-400 text-xs">
+                                Drag knobs left/right (like DaVinci Resolve) or up/down (DAW style). Hold Shift for fine precision.
+                            </p>
                         </div>
 
                         <Separator className="h-px w-full bg-gray-700 my-2" />

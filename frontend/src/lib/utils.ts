@@ -17,6 +17,16 @@ export function clamp(value: number, min?: number, max?: number): number {
   return value;
 }
 
+/** Clamps `value` to `[min, max]` and snaps it to the nearest multiple of `step`. */
+export function snapAndClamp(value: number, min: number, max: number, step: number): number {
+  const clamped = clamp(value, min, max);
+  if (step <= 0 || !Number.isFinite(step)) {
+    return clamped;
+  }
+  const snapped = Math.round(clamped / step) * step;
+  return clamp(Number(snapped.toFixed(10)), min, max);
+}
+
 export function sanitizeProjectDataForComparison(data: main.ProjectDataPayload | null): unknown {
   if (data == null) {
     return null

@@ -1,8 +1,8 @@
 // components/SilenceControls.tsx
 
 import { defaultParameters, isConstituentClipOverridden, useClipParameter, useClipStore, useHasGroupOverrides, useHasRegionModifications } from '@/stores/clipStore';
-import { Info, InfoIcon, Link, PowerIcon, PowerOffIcon, Unlink } from 'lucide-react';
-import React, { useCallback, useMemo, useState } from 'react';
+import { Info, InfoIcon, Link, PowerIcon, PowerOffIcon, RotateCcw, Unlink } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 // Import your reusable UI components
 import { Button, buttonVariants } from '@/components/ui/button';
@@ -17,15 +17,123 @@ import {
     AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { Label } from '@/components/ui/label';
-import SliderZag from '@/components/ui/sliderZag';
+import { RotaryKnob } from '@/components/ui/RotaryKnob';
+import { DraggableNumber } from '@/components/ui/DraggableNumber';
 import ResetButton from './ResetButton';
 import { Separator } from '@radix-ui/react-dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 import { DisplayClip } from '@/lib/clipUtils';
 import { main } from '@wails/go/models';
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from '../ui/select';
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from '@/components/ui/context-menu';
 import { cn, truncateFilename } from '@/lib/utils';
 
+
+interface KnobParameterProps {
+    label: string;
+    tooltipContent: React.ReactNode;
+    value: number;
+    onChange: (value: number) => void;
+    onReset: () => void;
+    min: number;
+    max: number;
+    step?: number;
+    fineStep?: number;
+    disabled: boolean;
+    ariaLabel?: string;
+}
+
+const _KnobParameter: React.FC<KnobParameterProps> = React.memo(({
+    label,
+    tooltipContent,
+    value,
+    onChange,
+    onReset,
+    min,
+    max,
+    step = 0.01,
+    fineStep = 0.001,
+    disabled,
+    ariaLabel,
+}) => {
+    const [adaptiveMax, setAdaptiveMax] = useState(() => Math.max(max, value));
+    const isDraggingRef = useRef(false);
+    const latestValueRef = useRef(value);
+    latestValueRef.current = value;
+
+    useEffect(() => {
+        if (value > adaptiveMax) {
+            setAdaptiveMax(value);
+        } else if (!isDraggingRef.current && value <= max && adaptiveMax !== max) {
+            setAdaptiveMax(max);
+        }
+    }, [value, max, adaptiveMax]);
+
+    const handleDragStateChange = useCallback((isDragging: boolean) => {
+        isDraggingRef.current = isDragging;
+        if (!isDragging && latestValueRef.current <= max) {
+            setAdaptiveMax(max);
+        }
+    }, [max]);
+
+    return (
+        <div className="relative flex flex-col items-center gap-1.5 min-w-[4.75rem]">
+            <Tooltip delayDuration={350}>
+                <Label className="font-normal text-xs text-stone-400 flex items-center justify-center gap-1 whitespace-nowrap">
+                    <span>{label}</span>
+                    <TooltipTrigger asChild>
+                        <InfoIcon className="text-zinc-600/60 hover:text-teal-600 w-3 h-3 shrink-0" />
+                    </TooltipTrigger>
+                </Label>
+                <TooltipContent className="max-w-50">
+                    {tooltipContent}
+                </TooltipContent>
+            </Tooltip>
+
+            <ContextMenu>
+                <ContextMenuTrigger asChild>
+                    <div className="flex flex-col items-center gap-1.5">
+                        <RotaryKnob
+                            value={value}
+                            onChange={onChange}
+                            onDragStateChange={handleDragStateChange}
+                            onDoubleClick={onReset}
+                            min={min}
+                            max={adaptiveMax}
+                            step={step}
+                            fineStep={fineStep}
+                            size={52}
+                            disabled={disabled}
+                            ariaLabel={ariaLabel ?? label}
+                        />
+
+                        <DraggableNumber
+                            value={value}
+                            onChange={onChange}
+                            onDragStateChange={handleDragStateChange}
+                            onReset={onReset}
+                            min={min}
+                            max={adaptiveMax}
+                            hardMax={Infinity}
+                            step={step}
+                            fineStep={fineStep}
+                            precision={2}
+                            unit="s"
+                            disabled={disabled}
+                            ariaLabel={ariaLabel ?? label}
+                        />
+                    </div>
+                </ContextMenuTrigger>
+                <ContextMenuContent>
+                    <ContextMenuItem className="text-xs" onSelect={onReset} disabled={disabled}>
+                        <RotateCcw className="h-3 w-3" />
+                        Reset to Default
+                    </ContextMenuItem>
+                </ContextMenuContent>
+            </ContextMenu>
+        </div>
+    );
+});
 
 const _MinDurationControl = React.memo(() => {
     const currentClipId = useClipStore(s => s.currentClipId);
@@ -36,42 +144,27 @@ const _MinDurationControl = React.memo(() => {
         useClipStore.getState().resetParameterToDefault(currentClipId, 'minDuration');
     }, [currentClipId]);
 
-
     const isDisabled = !currentClipId;
 
     return (
-        <div className='space-y-1'>
-            <Tooltip delayDuration={350}>
-                <Label className="font-normal text-sm w-52 text-stone-400 flex text-center gap-2">
-                    Minimum Duration
-                    <TooltipTrigger asChild>
-                        <InfoIcon className='text-zinc-600/60 hover:text-teal-600 w-3.5' />
-                    </TooltipTrigger>
-                </Label>
-                <TooltipContent className='max-w-50'>
+        <_KnobParameter
+            label="Min Duration"
+            ariaLabel="Minimum Duration"
+            tooltipContent={
+                <>
                     <h1 className='font-semibold tracking-tight'>Minimum Silence Duration</h1>
                     <p>Minimum Duration for a segment to be considered silent.</p>
-                </TooltipContent>
-            </Tooltip>
-            <div className="flex items-center space-x-5 h-10">
-                <div className="flex w-64 items-center space-x-2" aria-disabled={isDisabled}>
-                    <SliderZag
-                        id={`min-duration-${currentClipId}`}
-                        min={0} max={2} step={0.001}
-                        value={[minDuration]}
-                        onChange={(vals) => setMinDuration(vals[0])}
-                        onDoubleClick={resetMinDuration}
-                        className="w-32 max-w-32 min-w-32"
-                        disabled={isDisabled}
-                    />
-                    <span className="text-sm text-zinc-100 font-mono tracking-tighter">
-                        {minDuration.toFixed(2)}
-                        <span className="text-zinc-400 ml-1">s</span>
-                    </span>
-                    <ResetButton onClick={resetMinDuration} disabled={isDisabled} />
-                </div>
-            </div>
-        </div>
+                </>
+            }
+            value={minDuration}
+            onChange={setMinDuration}
+            onReset={resetMinDuration}
+            min={0}
+            max={2}
+            step={0.01}
+            fineStep={0.001}
+            disabled={isDisabled}
+        />
     );
 });
 
@@ -95,83 +188,81 @@ const _PaddingControl = React.memo(() => {
         }
     }, [paddingLocked, setPaddingLeft, setPaddingRight]);
 
-    const resetPadding = useCallback(() => {
-        if (!currentClipId) return;
-        useClipStore.getState().resetParameterToDefault(currentClipId, 'paddingLeft');
-        setPaddingLocked(true);
-    }, [currentClipId, setPaddingLocked]);
+    const resetLeft = useCallback(() => {
+        handlePaddingChange('left', defaultParameters.paddingLeft);
+    }, [handlePaddingChange]);
+
+    const resetRight = useCallback(() => {
+        handlePaddingChange('right', defaultParameters.paddingRight);
+    }, [handlePaddingChange]);
 
     const isDisabled = !currentClipId;
 
     return (
-        <div className='space-y-1 h-20'>
-            <Label className="font-normal text-sm w-52 text-stone-400 flex text-center gap-2">
-                Padding
-            </Label>
-            <div className="flex items-baseline space-x-5 h-14">
-                <div className="flex items-start space-x-0" aria-disabled={isDisabled}>
-                    {/* Left Padding */}
-                    <div className="flex flex-col space-y-1 w-full">
-                        <div className="flex items-center">
-                            <SliderZag
-                                id={`padding-l-${currentClipId}`}
-                                min={0} max={1} step={0.01}
-                                value={[paddingLeft]}
-                                onChange={(vals) => handlePaddingChange("left", vals[0])}
-                                onDoubleClick={() => handlePaddingChange("left", defaultParameters.paddingLeft)}
-                                className="w-32"
-                                disabled={isDisabled}
-                            />
-                            <Button variant="ghost" size="icon" onClick={() => setPaddingLocked(!paddingLocked)} className="text-zinc-500 pl-2 hover:text-zinc-300 text-center" disabled={isDisabled}>
-                                {paddingLocked ? <Link className="h-4 w-4" /> : <Unlink className="h-4 w-4" />}
-                            </Button>
-                        </div>
-                        <div className='items-center flex gap-2 text-center'>
-                            <span className="text-sm tracking-normal text-zinc-400 text-center">Left: <span className="text-zinc-100 text-sm font-normal font-mono tracking-tighter">{paddingLeft.toFixed(2)}<span className="text-zinc-400 ml-1 lowercase">s</span></span></span>
-                            <Tooltip delayDuration={350}>
-                                <TooltipTrigger asChild>
-                                    <InfoIcon className='text-zinc-600/60 hover:text-teal-600 w-3.5' />
-                                </TooltipTrigger>
-                                <TooltipContent className='max-w-50'>
-                                    <h1 className='font-semibold tracking-tight'>Padding Left</h1>
-                                    <p>Trims the start of the silence.</p>
-                                    <p>Content before the detected silence extends.</p>
-                                </TooltipContent>
-                            </Tooltip>
-                        </div>
-                    </div>
+        <div className="flex items-start gap-1.5" aria-disabled={isDisabled}>
+            <_KnobParameter
+                label="Pad Left"
+                ariaLabel="Padding Left"
+                tooltipContent={
+                    <>
+                        <h1 className='font-semibold tracking-tight'>Padding Left</h1>
+                        <p>Trims the start of the silence.</p>
+                        <p>Content before the detected silence extends.</p>
+                    </>
+                }
+                value={paddingLeft}
+                onChange={(val) => handlePaddingChange('left', val)}
+                onReset={resetLeft}
+                min={0}
+                max={1}
+                step={0.01}
+                fineStep={0.001}
+                disabled={isDisabled}
+            />
 
-                    {/* Right Padding */}
-                    <div className="flex flex-col space-y-1 w-full">
-                        <div className="flex items-center space-x-2">
-                            <SliderZag
-                                id={`padding-r-${currentClipId}`}
-                                min={0} max={1} step={0.01}
-                                value={[paddingRight]}
-                                onChange={(vals) => handlePaddingChange("right", vals[0])}
-                                onDoubleClick={() => handlePaddingChange("right", defaultParameters.paddingRight)}
-                                className="w-32 max-w-32 min-w-32"
-                                disabled={isDisabled}
-                                dir='rtl'
-                            />
-                            <span className='flex left-4'><ResetButton onClick={resetPadding} disabled={isDisabled} /></span>
-                        </div>
-                        <div className='flex gap-2 text-center items-center'>
-                            <span className="text-sm tracking-normal text-zinc-400 text-center">Right: <span className="text-zinc-100 text-sm font-normal font-mono tracking-tighter">{paddingRight.toFixed(2)}<span className="text-zinc-400 ml-1 lowercase">s</span></span></span>
-                            <Tooltip delayDuration={350}>
-                                <TooltipTrigger asChild>
-                                    <InfoIcon className='text-zinc-600/60 hover:text-teal-600 w-3.5' />
-                                </TooltipTrigger>
-                                <TooltipContent className='max-w-50'>
-                                    <h1 className='font-semibold tracking-tight'>Padding Right</h1>
-                                    <p>Trims the end of the silence.</p>
-                                    <p>The content after the detected silence starts sooner.</p>
-                                </TooltipContent>
-                            </Tooltip>
-                        </div>
-                    </div>
-                </div>
-            </div>
+            <Tooltip delayDuration={350}>
+                <TooltipTrigger asChild>
+                    <Button
+                        variant="ghost"
+                        size="icon"
+                        type="button"
+                        onClick={() => setPaddingLocked(!paddingLocked)}
+                        disabled={isDisabled}
+                        aria-label={paddingLocked ? 'Unlink left and right padding' : 'Link left and right padding'}
+                        className={cn(
+                            'size-7 mt-7 transition-colors cursor-pointer shrink-0',
+                            paddingLocked
+                                ? 'text-teal-400 hover:text-teal-300'
+                                : 'text-zinc-500 hover:text-zinc-300'
+                        )}
+                    >
+                        {paddingLocked ? <Link className="h-3.5 w-3.5" /> : <Unlink className="h-3.5 w-3.5" />}
+                    </Button>
+                </TooltipTrigger>
+                <TooltipContent className="max-w-50">
+                    <p>{paddingLocked ? 'Unlink Left & Right Padding' : 'Link Left & Right Padding'}</p>
+                </TooltipContent>
+            </Tooltip>
+
+            <_KnobParameter
+                label="Pad Right"
+                ariaLabel="Padding Right"
+                tooltipContent={
+                    <>
+                        <h1 className='font-semibold tracking-tight'>Padding Right</h1>
+                        <p>Trims the end of the silence.</p>
+                        <p>The content after the detected silence starts sooner.</p>
+                    </>
+                }
+                value={paddingRight}
+                onChange={(val) => handlePaddingChange('right', val)}
+                onReset={resetRight}
+                min={0}
+                max={1}
+                step={0.01}
+                fineStep={0.001}
+                disabled={isDisabled}
+            />
         </div>
     );
 });
@@ -188,39 +279,25 @@ const _MinContentControl = React.memo(() => {
     const isDisabled = !currentClipId;
 
     return (
-        <div className='space-y-1'>
-            <Tooltip delayDuration={350}>
-                <Label className="font-normal text-sm w-52 text-stone-400 flex text-center gap-2">
-                    Silence Merge
-                    <TooltipTrigger asChild>
-                        <InfoIcon className='text-zinc-600/60 hover:text-teal-600 w-3.5' />
-                    </TooltipTrigger>
-                </Label>
-                <TooltipContent className='max-w-50'>
+        <_KnobParameter
+            label="Silence Merge"
+            ariaLabel="Silence Merge"
+            tooltipContent={
+                <>
                     <h1 className='font-semibold tracking-tight'>Silence Merge</h1>
                     <p>Content segments shorter than this will be considered as silence and merged with surrounding silences.</p>
                     <p>Use this to remove mic bumps, lip smacks, etc.</p>
-                </TooltipContent>
-            </Tooltip>
-            <div className="flex items-center space-x-5 h-10">
-                <div className="flex w-56 items-center gap-2" aria-disabled={isDisabled}>
-                    <SliderZag
-                        id={`min-content-${currentClipId}`}
-                        min={0} max={1} step={0.01}
-                        value={[minContent]}
-                        onChange={(vals) => setMinContent(vals[0])}
-                        onDoubleClick={resetMinContent}
-                        className="w-32 max-w-32 min-w-32"
-                        disabled={isDisabled}
-                    />
-                    <span className="text-sm text-zinc-100 font-mono tracking-tighter">
-                        {minContent.toFixed(2)}
-                        <span className="text-zinc-400 ml-1">s</span>
-                    </span>
-                    <span className='flex'><ResetButton onClick={resetMinContent} disabled={isDisabled} /></span>
-                </div>
-            </div>
-        </div>
+                </>
+            }
+            value={minContent}
+            onChange={setMinContent}
+            onReset={resetMinContent}
+            min={0}
+            max={1}
+            step={0.01}
+            fineStep={0.001}
+            disabled={isDisabled}
+        />
     );
 });
 
@@ -302,19 +379,19 @@ export const SilenceControls: React.FC<SilenceControlsProps> = ({ displayClips, 
     }, [isLocalView, constituentItems, currentClipId, activeDisplayClip]);
 
     return (
-        <div className="w-full px-2 sm:px-3 xl:px-4 pt-4 sm:pt-5 flex flex-col gap-4 space-y-1">
+        <div className="flex flex-col gap-3 min-w-0 w-full">
             <div>
                 <div className="flex items-center justify-between gap-3 mb-2 min-h-8">
                     {/* Left: Dropdown selector (grouped clips) OR Title (normal clips) */}
-                    <div className="flex items-center gap-2 min-w-0">
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
                         {!activeDisplayClip ? (
                             <span className="text-sm font-medium text-zinc-400 tracking-tight">
                                 Silence Detection
                             </span>
                         ) : isGroup ? (
-                            <div className="flex items-center gap-2 min-w-0">
+                            <div className="flex items-center gap-2 min-w-0 flex-1">
                                 <Select value={selectValue} onValueChange={handleSelectChange}>
-                                    <SelectTrigger className="h-8 min-w-50 max-w-70 sm:min-w-55 sm:max-w-85">
+                                    <SelectTrigger className="h-8 min-w-40 max-w-64 w-full">
                                         <SelectValue placeholder="Select view..." />
                                     </SelectTrigger>
                                     <SelectContent>
@@ -361,7 +438,7 @@ export const SilenceControls: React.FC<SilenceControlsProps> = ({ displayClips, 
                                                 This overview shows you what the edits are going to be like for all clips in the group.
                                             </p>
                                             <p className="text-zinc-300">
-                                                Sliders display the average across all clips in this group. Adjusting a parameter offsets all clips relatively, preserving individual adjustments made in Local View.
+                                                Controls display the average across all clips in this group. Adjusting a parameter offsets all clips relatively, preserving individual adjustments made in Local View.
                                             </p>
                                         </TooltipContent>
                                     </Tooltip>
@@ -371,7 +448,7 @@ export const SilenceControls: React.FC<SilenceControlsProps> = ({ displayClips, 
                             <Tooltip delayDuration={400}>
                                 <TooltipTrigger asChild>
                                     <span
-                                        className="text-sm font-medium text-zinc-200 tracking-tight truncate max-w-70 sm:max-w-90 block cursor-default"
+                                        className="text-sm font-medium text-zinc-200 tracking-tight truncate block cursor-default"
                                     >
                                         {truncateFilename(clipFullName, 35)}
                                     </span>
@@ -462,19 +539,11 @@ export const SilenceControls: React.FC<SilenceControlsProps> = ({ displayClips, 
                 </AlertDialogContent>
             </AlertDialog>
 
-            <div>
-                <div className="flex flex-wrap gap-6 lg:flex-row lg:items-start lg:gap-6 justify-between transition-all duration-200">
-                    {/* Left column */}
-                    <div className="flex flex-col gap-4 pb-2">
-                        <_MinDurationControl />
-                        <_PaddingControl />
-                    </div>
-
-                    {/* Right column */}
-                    <div className="flex flex-col gap-6">
-                        <_MinContentControl />
-                    </div>
-                </div>
+            <div className="flex flex-wrap items-start justify-between gap-x-2 sm:gap-x-3 gap-y-3 pt-0.5 pb-0.5 w-full max-w-md mx-auto md:mx-0">
+                <_MinDurationControl />
+                <_MinContentControl />
+                <div className="h-14 w-px bg-zinc-800/80 self-center hidden sm:block" />
+                <_PaddingControl />
             </div>
         </div>
     );

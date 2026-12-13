@@ -415,13 +415,13 @@ const RemoveSilencesButton: React.FC<PythonRunnerProps> = (props) => {
       disabled={buttonDisabled}
       className={
         cn(
-          "bg-stone-700/10 shadow-xl border-2 rounded-xl border-orange-400/60 hover:bg-gradient-to-b from-red-800/10 to-orange-800/20 text-white p-8 font-extralight",
+          "bg-stone-700/10 shadow-xl border-2 rounded-xl border-orange-400/60 hover:bg-gradient-to-b from-red-800/10 to-orange-800/20 text-white font-extralight h-auto",
           `${buttonDisabled ? "opacity-50 cursor-not-allowed" : ""}`,
-          "w-42 md:w-3xs sm:w-48"
+          "w-44 sm:w-48 py-4 px-4 md:w-60 md:py-6 md:px-5"
         )}
     >
-      <span className="items-center font-label align-middle flex text-base md:text-[1.45rem] tracking-normal gap-4 font-light">
-        <AudioWaveformIcon size={32} className="scale-125 md:scale-150 text-gray-500" />
+      <span className="items-center font-label align-middle flex text-sm sm:text-base md:text-[1.35rem] tracking-normal gap-2.5 md:gap-3 font-light">
+        <AudioWaveformIcon size={22} className="text-gray-500 md:scale-125" />
         {currentButtonText}
       </span>
     </Button>

@@ -746,6 +746,7 @@ func (a *App) GetSettings() (map[string]any, error) {
 			defaultSettings["enableCleanup"] = true
 			defaultSettings["UiScale"] = 1.0
 			defaultSettings["autoAdvanceClip"] = false
+			defaultSettings["knobDragDirection"] = "horizontal"
 
 			jsonData, marshalErr := json.MarshalIndent(defaultSettings, "", "  ")
 			if marshalErr != nil {

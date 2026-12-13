@@ -156,10 +156,7 @@ const clampParameter = (key: keyof ClipParameters, val: number): number => {
   if (key === 'threshold') {
     return Math.max(-60, Math.min(0, rounded));
   }
-  if (key === 'minDuration') {
-    return Math.max(0, Math.min(2, rounded));
-  }
-  return Math.max(0, Math.min(1, rounded));
+  return Math.max(0, rounded);
 };
 
 export const useClipStore = create<ClipStore>((set, get) => ({

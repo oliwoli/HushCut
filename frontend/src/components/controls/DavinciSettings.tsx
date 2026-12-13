@@ -52,7 +52,7 @@ const _KeepSilenceSetting = React.memo(() => {
 
 export const DavinciSettings = () => {
     return (
-        <div className="space-y-1 w-[12rem] md:w-[16rem] px-1 pt-1 pb-1 flex gap-4 leading-1">
+        <div className="flex items-center gap-4 md:w-60 md:justify-between px-0.5 leading-1">
             <_MakeNewTimelineSetting />
             <_KeepSilenceSetting />
         </div>
