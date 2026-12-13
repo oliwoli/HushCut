@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { WaveformScale } from '@/lib/utils';
 
 export type KnobDragDirection = 'horizontal' | 'vertical';
 
@@ -13,6 +14,8 @@ interface UiState {
   setConfirmOverwritePerClipChanges: (confirm: boolean) => void;
   knobDragDirection: KnobDragDirection;
   setKnobDragDirection: (dir: KnobDragDirection) => void;
+  waveformScale: WaveformScale;
+  setWaveformScale: (scale: WaveformScale) => void;
 }
 
 export const useUiStore = create<UiState>((set) => ({
@@ -26,4 +29,6 @@ export const useUiStore = create<UiState>((set) => ({
   setConfirmOverwritePerClipChanges: (confirm) => set({ confirmOverwritePerClipChanges: confirm }),
   knobDragDirection: 'horizontal',
   setKnobDragDirection: (dir) => set({ knobDragDirection: dir }),
+  waveformScale: 'logarithmic',
+  setWaveformScale: (scale) => set({ waveformScale: scale }),
 }));

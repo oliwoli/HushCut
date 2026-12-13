@@ -606,6 +606,12 @@ function AppContent() {
           if (settings && typeof settings.autoAdvanceClip === "boolean") {
             useGlobalStore.getState().setAutoAdvanceClip(settings.autoAdvanceClip);
           }
+          if (settings?.knobDragDirection === "vertical" || settings?.knobDragDirection === "horizontal") {
+            useUiStore.getState().setKnobDragDirection(settings.knobDragDirection);
+          }
+          if (settings?.waveformScale === "linear" || settings?.waveformScale === "logarithmic") {
+            useUiStore.getState().setWaveformScale(settings.waveformScale);
+          }
         }).catch(() => {});
 
         if (isFfmpegReady && pyReady) {

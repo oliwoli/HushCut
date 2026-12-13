@@ -1,10 +1,14 @@
-import { clamp, cn, snapAndClamp } from "@/lib/utils";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { clamp, cn, dbToVisual, snapAndClamp, visualToDb } from "@/lib/utils";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useGlobalStore } from "@/stores/clipStore";
+import { useUiStore } from "@/stores/uiStore";
 
 import faderImg from "../../assets/images/ex09.png"
 
 const defaultMarks = [0, -5, -10, -20, -30, -40, -50, -60];
+const linearTicks = [0, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -12, -14, -15, -16, -18, -20, -25, -30, -40, -60];
+const linearLabeled = new Set([0, -3, -6, -10, -15, -20, -60]);
+const linearMajor = new Set([0, -3, -6, -10, -20, -60]);
 
 export interface SliderProps {
   marks?: number[];
@@ -24,6 +28,7 @@ export function ThresholdSlider({
   onDoubleClick = () => { },
 }: SliderProps) {
   const [currentDbValue, setCurrentDbValue] = useState(defaultDb);
+  const waveformScale = useUiStore((s) => s.waveformScale);
 
   useEffect(() => {
     setCurrentDbValue(defaultDb);
@@ -31,7 +36,6 @@ export function ThresholdSlider({
 
   const actualMinDb = Math.min(minDb, maxDb);
   const actualMaxDb = Math.max(minDb, maxDb);
-  const rangeDb = actualMaxDb - actualMinDb;
 
   const setIsThresholdDragging = useGlobalStore((s) => s.setIsThresholdDragging);
 
@@ -41,7 +45,7 @@ export function ThresholdSlider({
     pointerId: number;
     lastY: number;
     trackHeight: number;
-    accumulated: number;
+    accumulatedVisual: number;
     lastEmitted: number;
   } | null>(null);
 
@@ -55,12 +59,13 @@ export function ThresholdSlider({
       const trackHeight = Math.max(1, rect.height);
       const clickedThumb = thumbRef.current?.contains(e.target as Node) ?? false;
 
+      let startVisual = dbToVisual(currentDbValue, waveformScale, actualMinDb, actualMaxDb);
       let startValue = currentDbValue;
       if (!clickedThumb) {
-        const clickPct = clamp((rect.bottom - e.clientY) / trackHeight, 0, 1);
+        startVisual = clamp((rect.bottom - e.clientY) / trackHeight, 0, 1);
         const step = e.shiftKey ? 0.01 : 0.1;
         startValue = snapAndClamp(
-          actualMinDb + clickPct * rangeDb,
+          visualToDb(startVisual, waveformScale, actualMinDb, actualMaxDb),
           actualMinDb,
           actualMaxDb,
           step
@@ -74,11 +79,11 @@ export function ThresholdSlider({
         pointerId: e.pointerId,
         lastY: e.clientY,
         trackHeight,
-        accumulated: startValue,
+        accumulatedVisual: startVisual,
         lastEmitted: startValue,
       };
     },
-    [actualMaxDb, actualMinDb, currentDbValue, onGainChange, rangeDb, setIsThresholdDragging]
+    [actualMaxDb, actualMinDb, currentDbValue, onGainChange, setIsThresholdDragging, waveformScale]
   );
 
   const handlePointerMove = useCallback(
@@ -90,23 +95,23 @@ export function ThresholdSlider({
       state.lastY = e.clientY;
       if (dy === 0) return;
 
-      const baseRate = rangeDb / state.trackHeight;
       const multiplier = e.shiftKey ? 0.1 : 1;
-      state.accumulated = clamp(
-        state.accumulated + dy * baseRate * multiplier,
-        actualMinDb,
-        actualMaxDb
+      state.accumulatedVisual = clamp(
+        state.accumulatedVisual + (dy / state.trackHeight) * multiplier,
+        0,
+        1
       );
 
       const activeStep = e.shiftKey ? 0.01 : 0.1;
-      const snapped = snapAndClamp(state.accumulated, actualMinDb, actualMaxDb, activeStep);
+      const rawDb = visualToDb(state.accumulatedVisual, waveformScale, actualMinDb, actualMaxDb);
+      const snapped = snapAndClamp(rawDb, actualMinDb, actualMaxDb, activeStep);
       if (snapped !== state.lastEmitted) {
         state.lastEmitted = snapped;
         setCurrentDbValue(snapped);
         onGainChange(snapped);
       }
     },
-    [actualMaxDb, actualMinDb, onGainChange, rangeDb]
+    [actualMaxDb, actualMinDb, onGainChange, waveformScale]
   );
 
   const finishPointerDrag = useCallback(
@@ -123,10 +128,48 @@ export function ThresholdSlider({
     [setIsThresholdDragging]
   );
 
-  const thumbPct =
-    rangeDb > 0
-      ? clamp(((currentDbValue - actualMinDb) / rangeDb) * 100, 0, 100)
-      : 0;
+  const thumbPct = dbToVisual(currentDbValue, waveformScale, actualMinDb, actualMaxDb) * 100;
+
+  const tickItems = useMemo(() => {
+    if (waveformScale === "linear") {
+      return linearTicks
+        .filter((dB) => dB >= actualMinDb && dB <= actualMaxDb)
+        .map((dB) => {
+          const isLabeled = linearLabeled.has(dB);
+          const isMajor = linearMajor.has(dB);
+          const isMedium = dB === -15 || dB === -30 || dB === -40;
+          const isSmall = !isMajor && !isMedium;
+          return {
+            dB,
+            pct: dbToVisual(dB, "linear", actualMinDb, actualMaxDb) * 100,
+            isLabeled,
+            isMajor,
+            isMedium,
+            isSmall,
+            hideOnCompact: dB === -15,
+          };
+        });
+    }
+
+    const count = Math.max(0, Math.floor(actualMaxDb - actualMinDb) + 1);
+    return Array.from({ length: count }, (_, i) => {
+      const dB = actualMinDb + i;
+      const absVal = Math.abs(dB);
+      const isLabeled = marks.includes(dB);
+      const isMajor = absVal % 10 === 0;
+      const isMedium = absVal % 5 === 0 && !isMajor;
+      const isSmall = !isMajor && !isMedium;
+      return {
+        dB,
+        pct: dbToVisual(dB, "logarithmic", actualMinDb, actualMaxDb) * 100,
+        isLabeled,
+        isMajor,
+        isMedium,
+        isSmall,
+        hideOnCompact: dB === -5,
+      };
+    });
+  }, [actualMaxDb, actualMinDb, marks, waveformScale]);
 
   return (
     <div className="flex items-center h-[calc(100%-5.688rem)] select-none pb-[0.313rem] pt-0 px-5">
@@ -144,29 +187,27 @@ export function ThresholdSlider({
         onPointerUp={finishPointerDrag}
         onPointerCancel={finishPointerDrag}
         onDoubleClick={onDoubleClick}
-        className="relative flex touch-none select-none h-full w-6 z-10 cursor-default focus-visible:outline-none"
+        className="relative flex touch-none select-none h-full w-6 z-10 cursor-default outline-none focus:outline-none focus-visible:outline-none"
       >
         <div className="relative h-full w-full">
           {/* Thumb */}
           <div
             ref={thumbRef}
-            tabIndex={-1}
             style={{
               bottom: `${thumbPct}%`,
               transform: "translateY(50%)",
             }}
             className={cn(
               "absolute left-0 h-12 w-12 flex items-center justify-items-center",
-              "focus-visible:outline-none",
+              "outline-none focus:outline-none focus-visible:outline-none",
               "disabled:pointer-events-none disabled:opacity-50"
             )}
           >
             <div
-              className="w-full h-full bg-contain bg-center bg-no-repeat relative left-[-0.988rem]"
+              className="w-full h-full bg-contain bg-center bg-no-repeat relative left-[-0.988rem] outline-none focus:outline-none"
               style={{
                 backgroundImage: `url(${faderImg})`,
               }}
-              tabIndex={-1}
             />
           </div>
         </div>
@@ -178,33 +219,13 @@ export function ThresholdSlider({
         className="relative h-full w-2 ml-0 top-0 mt-[3.2525%] right-3 font-mono"
         style={{ containerType: "size" }}
       >
-        {Array.from({ length: actualMaxDb - actualMinDb + 1 }, (_, i) => {
-          const dB = actualMinDb + i;
-          const pct =
-            rangeDb > 0
-              ? ((dB - actualMinDb) / rangeDb) * 100
-              : dB === actualMinDb
-                ? 0
-                : 100;
-
+        {tickItems.map(({ dB, pct, isLabeled, isMajor, isMedium, isSmall, hideOnCompact }) => {
           const absVal = Math.abs(dB);
-          const isLabeled = marks.includes(dB);
-
-          // Refined logic for tick types
-          const isMajor = absVal % 10 === 0;
-          const isMedium = absVal % 5 === 0 && !isMajor;
-          const isSmall = !isMajor && !isMedium;
-
           const tickWidth = isMajor
             ? "w-[0.75rem]"
             : isMedium || isLabeled
               ? "w-[0.5rem]"
               : "w-[0.25rem]";
-          const tickColor = isMajor
-            ? "bg-zinc-400"
-            : isMedium
-              ? "bg-zinc-500"
-              : "bg-zinc-600";
 
           return (
             <div
@@ -218,7 +239,7 @@ export function ThresholdSlider({
               style={{ bottom: `${pct}%` }}
             >
               <div
-                className={cn("h-px", tickColor, tickWidth)}
+                className={cn("h-px bg-zinc-400/65", tickWidth)}
               />
 
               {isLabeled && (
@@ -226,7 +247,7 @@ export function ThresholdSlider({
                   className={cn(
                     "absolute left-[0.938rem] top-1/2 -translate-y-1/2 text-xs text-zinc-400/90 select-none",
                     {
-                      "[@container(max-height:260px)]:hidden": dB === -5,
+                      "[@container(max-height:260px)]:hidden": hideOnCompact,
                     },
                     {
                       "[@container(max-height:200px)]:hidden": !isMajor,

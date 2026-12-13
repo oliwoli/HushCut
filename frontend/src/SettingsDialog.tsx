@@ -13,7 +13,7 @@ import { GetSettings, SaveSettings, SelectDirectory } from "@wails/go/main/App";
 import { Switch } from "./components/ui/switch";
 import { Separator } from "@radix-ui/react-context-menu";
 import SliderZag from "./components/ui/sliderZag";
-import { clamp, cn } from "./lib/utils";
+import { clamp, cn, type WaveformScale } from "./lib/utils";
 import { toast } from "sonner";
 import { useUiStore, type KnobDragDirection } from "./stores/uiStore";
 import { useGlobalStore } from "./stores/clipStore";
@@ -37,6 +37,7 @@ export const SettingsDialog = ({ open, onOpenChange }: SettingsDialogProps) => {
     const currUiScale = useUiStore((s) => s.uiScale);
     const setUiScale = useUiStore((s) => s.setUiScale);
     const setGlobalKnobDragDirection = useUiStore((s) => s.setKnobDragDirection);
+    const setGlobalWaveformScale = useUiStore((s) => s.setWaveformScale);
     const setGlobalAutoAdvance = useGlobalStore((s) => s.setAutoAdvanceClip);
 
     useEffect(() => {
@@ -52,6 +53,8 @@ export const SettingsDialog = ({ open, onOpenChange }: SettingsDialogProps) => {
                 const dir: KnobDragDirection = settings.knobDragDirection === 'vertical' ? 'vertical' : 'horizontal';
                 setKnobDragDirection(dir);
                 setGlobalKnobDragDirection(dir);
+                const scale: WaveformScale = settings.waveformScale === 'linear' ? 'linear' : 'logarithmic';
+                setGlobalWaveformScale(scale);
             });
             setInternalOpen(true);
             setDialogOpacity(1);
@@ -63,7 +66,7 @@ export const SettingsDialog = ({ open, onOpenChange }: SettingsDialogProps) => {
 
             return () => clearTimeout(fadeOutTimer);
         }
-    }, [open, setGlobalAutoAdvance, setGlobalKnobDragDirection, setUiScale]);
+    }, [open, setGlobalAutoAdvance, setGlobalKnobDragDirection, setGlobalWaveformScale, setUiScale]);
 
 
     useEffect(() => {
@@ -74,8 +77,10 @@ export const SettingsDialog = ({ open, onOpenChange }: SettingsDialogProps) => {
             }
             const dir: KnobDragDirection = settings.knobDragDirection === 'vertical' ? 'vertical' : 'horizontal';
             setGlobalKnobDragDirection(dir);
+            const scale: WaveformScale = settings.waveformScale === 'linear' ? 'linear' : 'logarithmic';
+            setGlobalWaveformScale(scale);
         });
-    }, [setGlobalAutoAdvance, setGlobalKnobDragDirection, setUiScale]);
+    }, [setGlobalAutoAdvance, setGlobalKnobDragDirection, setGlobalWaveformScale, setUiScale]);
 
     const handleSelectFolder = async () => {
         const path = await SelectDirectory();
@@ -92,6 +97,7 @@ export const SettingsDialog = ({ open, onOpenChange }: SettingsDialogProps) => {
             uiScale: currUiScale,
             autoAdvanceClip,
             knobDragDirection,
+            waveformScale: useUiStore.getState().waveformScale,
         }).then(() => {
             setGlobalAutoAdvance(autoAdvanceClip);
             setGlobalKnobDragDirection(knobDragDirection);

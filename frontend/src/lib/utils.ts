@@ -27,6 +27,59 @@ export function snapAndClamp(value: number, min: number, max: number, step: numb
   return clamp(Number(snapped.toFixed(10)), min, max);
 }
 
+export type WaveformScale = 'logarithmic' | 'linear';
+
+/** Maps a dB value in `[minDb, maxDb]` to normalized visual height in `[0, 1]`. */
+export function dbToVisual(
+  db: number,
+  scale: WaveformScale,
+  minDb = -60,
+  maxDb = 0
+): number {
+  const range = maxDb - minDb;
+  if (range <= 0) return 0;
+  if (scale === 'logarithmic') {
+    return clamp((db - minDb) / range, 0, 1);
+  }
+  const minAmp = Math.pow(10, minDb / 20);
+  const maxAmp = Math.pow(10, maxDb / 20);
+  const ampRange = maxAmp - minAmp;
+  if (ampRange <= 0) return 0;
+  const amp = Math.pow(10, db / 20);
+  return clamp((amp - minAmp) / ampRange, 0, 1);
+}
+
+/** Inverse of `dbToVisual`: maps normalized visual height `[0, 1]` back to dB in `[minDb, maxDb]`. */
+export function visualToDb(
+  visual: number,
+  scale: WaveformScale,
+  minDb = -60,
+  maxDb = 0
+): number {
+  const v = clamp(visual, 0, 1);
+  if (scale === 'logarithmic') {
+    return minDb + v * (maxDb - minDb);
+  }
+  const minAmp = Math.pow(10, minDb / 20);
+  const maxAmp = Math.pow(10, maxDb / 20);
+  const amp = minAmp + v * (maxAmp - minAmp);
+  if (amp <= 0) return minDb;
+  return clamp(20 * Math.log10(amp), minDb, maxDb);
+}
+
+/** Converts a precomputed logarithmic peak (`[0, 1]`) to the requested display scale. */
+export function logPeakToVisual(
+  logPeak: number,
+  scale: WaveformScale,
+  minDb = -60,
+  maxDb = 0
+): number {
+  if (scale === 'logarithmic') return logPeak;
+  if (logPeak <= 0) return 0;
+  if (logPeak >= 1) return 1;
+  return dbToVisual(visualToDb(logPeak, 'logarithmic', minDb, maxDb), 'linear', minDb, maxDb);
+}
+
 export function sanitizeProjectDataForComparison(data: main.ProjectDataPayload | null): unknown {
   if (data == null) {
     return null
