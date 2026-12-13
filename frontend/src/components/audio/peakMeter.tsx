@@ -1,5 +1,7 @@
 import { usePlaybackStore } from '@/stores/clipStore';
 import { useWaveformStore } from '@/stores/waveformStore';
+import { useUiStore } from '@/stores/uiStore';
+import { logPeakToVisual, visualToDb } from '@/lib/utils';
 import React, { useEffect, useRef } from 'react';
 
 // Helper functions can live in this file or a shared utils file
@@ -20,13 +22,6 @@ const computePeakEnvelope = (data: number[], duration: number, fps = 60) => {
     return envelope;
 };
 
-const normalizedToDb = (normalizedVal: number, minDb: number, maxDb: number) => {
-    if (normalizedVal <= 0) return minDb;
-    if (normalizedVal >= 1) return maxDb;
-    const dbRange = maxDb - minDb;
-    return (normalizedVal * dbRange) + minDb;
-};
-
 const getColorForDb = (db: number) => {
     if (db > -8) return '#ef4444'; // Red
     if (db > -18) return '#facc15'; // Yellow
@@ -37,6 +32,7 @@ const getColorForDb = (db: number) => {
 export const PeakMeter: React.FC = () => {
 
     const { peakData } = useWaveformStore();
+    const waveformScale = useUiStore((s) => s.waveformScale);
 
     const peakMeterRef = useRef<HTMLDivElement>(null);
     const peakHoldRef = useRef<HTMLDivElement>(null);
@@ -57,11 +53,33 @@ export const PeakMeter: React.FC = () => {
             return;
         }
 
-        const { peaks: waveformDataPoints, duration } = peakData;
+        const { peaks: rawWaveformDataPoints, duration } = peakData;
+        const waveformDataPoints =
+            waveformScale === 'logarithmic'
+                ? rawWaveformDataPoints
+                : rawWaveformDataPoints.map((p) => logPeakToVisual(p, waveformScale));
         const peakEnvelope = computePeakEnvelope(waveformDataPoints, duration);
         if (peakEnvelope.length === 0) return;
 
+        heldPeakValueRef.current = 0;
+        peakMeterDisplayValueRef.current = 0;
+        peakIsVisibleRef.current = false;
+
+        const peakBar = peakMeterRef.current;
+        const parentEl = peakBar.parentElement;
+        let containerHeight = parentEl?.clientHeight || 1;
+        let resizeObserver: ResizeObserver | null = null;
+        if (parentEl && typeof ResizeObserver === 'function') {
+            resizeObserver = new ResizeObserver(() => {
+                containerHeight = parentEl.clientHeight || 1;
+            });
+            resizeObserver.observe(parentEl);
+        }
+
         let animationFrameId: number | null = null;
+        let isDisposed = false;
+        let lastPeakOpacity = '';
+        let lastPeakColor = '';
 
         let holdDuration = 1000;
         const falloffRate = 0.005;
@@ -71,27 +89,32 @@ export const PeakMeter: React.FC = () => {
         const maxDisplayDb = 0.0;
 
         const updatePeakMeter = () => {
+            animationFrameId = null;
+            if (isDisposed) return;
+
             const now = performance.now();
             // Non-reactively get the latest value from the store
             const { currentTime, isPlaying } = usePlaybackStore.getState();
 
-
-            const frameIndex = Math.min(
-                Math.floor((currentTime / duration) * peakEnvelope.length),
-                peakEnvelope.length - 1
+            const frameIndex = Math.max(
+                0,
+                Math.min(
+                    Math.floor((currentTime / duration) * peakEnvelope.length),
+                    peakEnvelope.length - 1
+                )
             );
 
             const targetValue = peakEnvelope[frameIndex] ?? 0;
             let displayValue = peakMeterDisplayValueRef.current;
 
             if (isPlaying) {
-                holdDuration = 1000
+                holdDuration = 1000;
                 displayValue = targetValue > displayValue
                     ? attackRate * targetValue + (1 - attackRate) * displayValue
                     : releaseRate * targetValue + (1 - releaseRate) * displayValue;
             } else {
                 displayValue = Math.max(0, displayValue - falloffRate);
-                holdDuration = 2500
+                holdDuration = 2500;
             }
 
             const peakHasExpired = now - heldPeakTimeRef.current > holdDuration;
@@ -108,34 +131,76 @@ export const PeakMeter: React.FC = () => {
                 }
             }
 
-            peakMeterDisplayValueRef.current = displayValue;
+            const shouldContinue =
+                isPlaying || displayValue > 0.0001 || peakIsVisibleRef.current;
 
-            if (peakMeterRef.current) {
-                peakMeterRef.current.style.transform = `scaleY(${displayValue})`;
+            if (!shouldContinue) {
+                displayValue = 0;
+                peakMeterDisplayValueRef.current = 0;
+                peakBar.style.transform = 'scaleY(0)';
+                if (peakHoldRef.current && lastPeakOpacity !== '0') {
+                    peakHoldRef.current.style.opacity = '0';
+                    lastPeakOpacity = '0';
+                }
+                return;
             }
 
-            if (peakHoldRef.current) {
-                const containerHeight = peakMeterRef.current?.parentElement?.offsetHeight ?? 1;
-                const markerY = containerHeight * (1 - heldPeakValueRef.current);
-                const heldPeakDb = normalizedToDb(heldPeakValueRef.current, minDisplayDb, maxDisplayDb);
-                const peakColor = getColorForDb(heldPeakDb);
+            peakMeterDisplayValueRef.current = displayValue;
+            peakBar.style.transform = `scaleY(${displayValue})`;
 
-                peakHoldRef.current.style.opacity = peakIsVisibleRef.current ? '1' : '0';
-                peakHoldRef.current.style.transform = `translateY(${markerY}px)`;
-                peakHoldRef.current.style.borderTopColor = peakColor;
+            if (peakHoldRef.current) {
+                const markerY = containerHeight * (1 - heldPeakValueRef.current);
+                const heldPeakDb = visualToDb(heldPeakValueRef.current, waveformScale, minDisplayDb, maxDisplayDb);
+                const peakColor = getColorForDb(heldPeakDb);
+                const nextOpacity = peakIsVisibleRef.current ? '1' : '0';
+
+                if (nextOpacity !== lastPeakOpacity) {
+                    peakHoldRef.current.style.opacity = nextOpacity;
+                    lastPeakOpacity = nextOpacity;
+                }
+                peakHoldRef.current.style.transform = `translate3d(0, ${markerY}px, 0)`;
+                if (peakColor !== lastPeakColor) {
+                    peakHoldRef.current.style.borderTopColor = peakColor;
+                    lastPeakColor = peakColor;
+                }
             }
 
             animationFrameId = requestAnimationFrame(updatePeakMeter);
         };
 
-        animationFrameId = requestAnimationFrame(updatePeakMeter);
+        const startLoop = () => {
+            if (!isDisposed && animationFrameId === null) {
+                animationFrameId = requestAnimationFrame(updatePeakMeter);
+            }
+        };
+
+        const unsubscribe = usePlaybackStore.subscribe((state) => {
+            if (state.isPlaying && animationFrameId === null) {
+                startLoop();
+            }
+        });
+
+        const { isPlaying } = usePlaybackStore.getState();
+        if (isPlaying || peakMeterDisplayValueRef.current > 0.0001 || peakIsVisibleRef.current) {
+            startLoop();
+        } else {
+            peakBar.style.transform = 'scaleY(0)';
+            if (peakHoldRef.current) {
+                peakHoldRef.current.style.opacity = '0';
+            }
+        }
 
         return () => {
-            if (animationFrameId) {
+            isDisposed = true;
+            unsubscribe();
+            if (resizeObserver) {
+                resizeObserver.disconnect();
+            }
+            if (animationFrameId !== null) {
                 cancelAnimationFrame(animationFrameId);
             }
         };
-    }, [peakData]);
+    }, [peakData, waveformScale]);
 
     return (
         <div className="h-full w-2">

@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -178,16 +179,48 @@ func (a *App) SendCommandToPython(commandName string, taskID string, params map[
 	}, nil
 }
 
+func isAllowedLocalOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	if u.Path != "" && u.Path != "/" {
+		return false
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "wails" {
+		return true
+	}
+
+	host := strings.ToLower(u.Hostname())
+	switch scheme {
+	case "http":
+		return host == "localhost" || host == "127.0.0.1" || host == "wails.localhost"
+	case "https":
+		return host == "wails.localhost"
+	default:
+		return false
+	}
+}
+
 func (a *App) commonMiddleware(next http.HandlerFunc, endpointRequiresAuth bool) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
 		// 1. Set CORS Headers
-		// 'actualPort' is assumed to be the globally available port of this server
-		// If 'actualPort' is 0 (server not fully initialized), this might not be ideal,
-		// but typically middleware runs after port is known.
-		origin := fmt.Sprintf("http://localhost:%d", actualPort)
-		writer.Header().Set("Access-Control-Allow-Origin", origin)
-		writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")           // Common methods
-		writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Auth-Token") // Common headers + future auth
+		reqOrigin := request.Header.Get("Origin")
+		if reqOrigin != "" && isAllowedLocalOrigin(reqOrigin) {
+			writer.Header().Set("Access-Control-Allow-Origin", reqOrigin)
+			writer.Header().Set("Vary", "Origin")
+		} else {
+			origin := fmt.Sprintf("http://localhost:%d", actualPort)
+			writer.Header().Set("Access-Control-Allow-Origin", origin)
+		}
+		writer.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS")
+		writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Auth-Token, Range, If-None-Match, If-Range")
+		writer.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified")
 
 		// 2. Handle OPTIONS (pre-flight) requests
 		if request.Method == http.MethodOptions {
@@ -359,10 +392,6 @@ func (a *App) LaunchHttpServer() error {
 }
 
 func (a *App) audioFileEndpoint(writer http.ResponseWriter, request *http.Request) {
-	origin := fmt.Sprintf("http://localhost:%d", actualPort)
-	writer.Header().Set("Access-Control-Allow-Origin", origin)
-	writer.Header().Set("Access-Control-Allow-Methods", "GET")
-
 	if request.Method == http.MethodOptions {
 		writer.WriteHeader(http.StatusOK)
 		return
@@ -480,11 +509,40 @@ func (a *App) handleRenderClip(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("Error waiting for file: %v", err), http.StatusInternalServerError)
 		return
 	}
-	if _, err := os.Stat(originalFilePath); os.IsNotExist(err) {
+	fileInfo, err := os.Stat(originalFilePath)
+	if os.IsNotExist(err) {
 		http.NotFound(w, r)
 		return
 	}
-	log.Printf("RenderClip: BUFFERING request for %s, segment %f to %f", originalFilePath, startSeconds, endSeconds)
+	if err != nil {
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	etag := fmt.Sprintf(`"%x-%x-%.6f-%.6f"`, fileInfo.Size(), fileInfo.ModTime().UnixNano(), startSeconds, endSeconds)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("Content-Type", "audio/wav")
+	w.Header().Set("Accept-Ranges", "bytes")
+	serveName := fmt.Sprintf("rendered_clip_%s_%.2f_%.2f.wav", cleanFileName, startSeconds, endSeconds)
+
+	f, openErr := os.Open(originalFilePath)
+	if openErr == nil {
+		sliceReader, sliceErr := newWavSliceReadSeeker(f, fileInfo.Size(), startSeconds, endSeconds)
+		if sliceErr == nil {
+			defer f.Close()
+			http.ServeContent(w, r, serveName, fileInfo.ModTime(), sliceReader)
+			return
+		}
+		f.Close()
+		log.Printf("RenderClip: Falling back to FFmpeg for %s (%v)", originalFilePath, sliceErr)
+	}
+
+	a.renderClipWithFFmpeg(w, r, originalFilePath, serveName, fileInfo.ModTime(), startSeconds, endSeconds)
+}
+
+func (a *App) renderClipWithFFmpeg(w http.ResponseWriter, r *http.Request, originalFilePath, serveName string, modTime time.Time, startSeconds, endSeconds float64) {
+	log.Printf("RenderClip: BUFFERING FFmpeg fallback for %s, segment %f to %f", originalFilePath, startSeconds, endSeconds)
 
 	// --- FFMPEG Command Setup ---
 	cmd := ExecCommand(a.ffmpegBinaryPath,
@@ -554,9 +612,6 @@ func (a *App) handleRenderClip(w http.ResponseWriter, r *http.Request) {
 	// If we get here, the audioData buffer is successfully filled.
 	// runtime.LogDebugf(a.ctx, "RenderClip: Successfully buffered %d bytes. Now serving content.", audioData.Len())
 	audioDataReader := bytes.NewReader(audioData.Bytes())
-
-	serveName := fmt.Sprintf("rendered_clip_%s_%.2f_%.2f.wav", cleanFileName, startSeconds, endSeconds)
-	modTime := time.Now()
 
 	// http.ServeContent is perfect for serving data from an in-memory buffer (via io.ReadSeeker).
 	// It will correctly set Content-Length, Content-Type, and handle range requests.

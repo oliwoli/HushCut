@@ -16,11 +16,13 @@ import { useSilenceData } from "@/hooks/useSilenceData";
 import Timecode, { FRAMERATE } from "smpte-timecode";
 
 import { SetDavinciPlayhead } from "@wails/go/main/App";
-import { secToFrames, formatDuration } from "@/lib/utils";
+import { dbToVisual, formatDuration, logPeakToVisual, secToFrames, type WaveformScale } from "@/lib/utils";
+import { useUiStore } from "@/stores/uiStore";
 import { useResizeObserver } from "@/hooks/hooks";
 import { ZoomSlider } from "@/components/ui/zoomSlider";
 import { useWaveformStore } from "@/stores/waveformStore";
 import { useWaveformData } from "@/hooks/useWaveformData";
+import { ChunkedWebAudioPlayer } from "@/lib/chunkedWebAudioPlayer";
 
 function usePlaybackControls({
   wavesurfer,
@@ -117,13 +119,8 @@ const formatAudioTime = (
   }
 };
 
-const getFrameFromTime = (time: number, frameRate: number): number => {
-  if (!time || !frameRate) return 0;
-  return Math.floor((time % 1) * frameRate);
-};
-
 interface TimecodeDisplayProps {
-  time: number;
+  time?: number;
   duration: number;
   frameRate: number;
 }
@@ -135,14 +132,35 @@ export const TimecodeDisplay: React.FC<TimecodeDisplayProps> = React.memo(({
 }) => {
   // Determine if the hour format is needed based on the total duration
   const showHours = duration >= 3600;
+  const timeSpanRef = useRef<HTMLSpanElement>(null);
+  const lastFrameKeyRef = useRef<number>(-1);
 
-  // Format the current time and total duration
-  const formattedTime = formatAudioTime(time, frameRate, showHours);
+  useEffect(() => {
+    const updateFromTime = (t: number) => {
+      const span = timeSpanRef.current;
+      if (!span) return;
+      const frameKey = Math.floor((Number.isFinite(t) ? t : 0) * frameRate);
+      if (frameKey !== lastFrameKeyRef.current) {
+        lastFrameKeyRef.current = frameKey;
+        span.textContent = formatAudioTime(t, frameRate, showHours);
+      }
+    };
+
+    lastFrameKeyRef.current = -1;
+    updateFromTime(usePlaybackStore.getState().currentTime);
+
+    return usePlaybackStore.subscribe((state) => {
+      updateFromTime(state.currentTime);
+    });
+  }, [frameRate, showHours]);
+
+  // Initial formatted time; subsequent playback updates mutate timeSpanRef directly
+  const formattedTime = formatAudioTime(time ?? 0, frameRate, showHours);
   const formattedDuration = formatAudioTime(duration, frameRate, showHours);
 
   return (
     <span className="ml-2 flex gap-1.5 pt-1 text-xs font-mono tracking-tighter text-gray-400/80 mb-0.75">
-      <span>{formattedTime}</span>
+      <span ref={timeSpanRef}>{formattedTime}</span>
       <span>/</span>
       <span>{formattedDuration}</span>
     </span>
@@ -200,6 +218,8 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
 
   const [threshold] = useClipParameter("threshold");
   const isThresholdDragging = useGlobalStore(s => s.isThresholdDragging);
+  const waveformScale = useUiStore(s => s.waveformScale);
+  const lastAppliedScaleRef = useRef<WaveformScale | null>(null);
 
   const waveformContainerRef = useRef<HTMLDivElement>(null);
   const minimapContainerRef = useRef<HTMLDivElement>(null); // 2. Add a Ref for Minimap container
@@ -212,6 +232,17 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const isPlayingRef = useRef(false);
   const [isLoading, setIsLoading] = useState(true);
+  const isLoadingRef = useRef(true);
+  useEffect(() => {
+    isLoadingRef.current = isLoading;
+  }, [isLoading]);
+
+  const activeClipStartFrameRef = useRef(activeClip.startFrame);
+  const projectFrameRateRef = useRef(projectFrameRate);
+  useEffect(() => {
+    activeClipStartFrameRef.current = activeClip.startFrame;
+    projectFrameRateRef.current = projectFrameRate;
+  }, [activeClip.startFrame, projectFrameRate]);
 
   const clipFrameDuration = activeClip.sourceEndFrame - activeClip.sourceStartFrame
   const duration = peakData?.duration || clipFrameDuration;
@@ -224,6 +255,130 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
     false
   );
 
+  const currentTimeRef = useRef(0);
+  const isUserSeekingRef = useRef(false);
+  const isScrubbingPlayheadRef = useRef(false);
+  const currTimelineFrameRef = useRef<number | null>(null);
+
+  const lastTimecodeRef = useRef<string | null>(null);
+  const lastCallTimeRef = useRef<number>(0);
+  const timerRef = useRef<number | null>(null);
+  const isUpdatingRef = useRef(false);
+  const cooldown = 200; // ms
+
+  const syncCurrentTime = useCallback((time: number) => {
+    currentTimeRef.current = time;
+    if (!isLoadingRef.current) {
+      currTimelineFrameRef.current =
+        secToFrames(time, projectFrameRateRef.current) + activeClipStartFrameRef.current;
+    }
+    setPlaybackState({ currentTime: time });
+  }, [setPlaybackState]);
+
+  const cancelScheduledDavinciSync = useCallback(() => {
+    if (timerRef.current != null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const scheduleDavinciPlayheadSync = useCallback((time: number) => {
+    if (isPlayingRef.current || isLoadingRef.current || !isUserSeekingRef.current) {
+      cancelScheduledDavinciSync();
+      return;
+    }
+
+    const fps = projectFrameRateRef.current;
+    const frame = secToFrames(time, fps) + activeClipStartFrameRef.current;
+    currTimelineFrameRef.current = frame;
+
+    const makeUpdate = async () => {
+      if (isUpdatingRef.current) return;
+      if (!isUserSeekingRef.current) return;
+
+      const f = Math.round(currTimelineFrameRef.current!);
+      const tcStr = Timecode(f, projectFrameRateRef.current as FRAMERATE, false).toString();
+
+      if (tcStr === lastTimecodeRef.current) {
+        isUserSeekingRef.current = false;
+        return;
+      }
+
+      let activeCursorOverride = false;
+
+    const endPointerInteraction = () => {
+      if (isScrubbingPlayheadRef.current) {
+        isScrubbingPlayheadRef.current = false;
+        waveformContainerRef.current?.classList.remove("is-scrubbing-playhead");
+      }
+      if (activeCursorOverride) {
+        activeCursorOverride = false;
+        if (
+          document.body.style.cursor === "w-resize" ||
+          document.body.style.cursor === "e-resize"
+        ) {
+          document.body.style.cursor = "";
+        }
+      }
+      document.removeEventListener("pointerup", endPointerInteraction);
+      document.removeEventListener("pointercancel", endPointerInteraction);
+    };
+
+    const handleWrapperPointerDown = (event: PointerEvent) => {
+      if (event.button !== 0 && event.button !== 1) return;
+
+      const handleEl = event
+        .composedPath()
+        .find(
+          (node): node is HTMLElement =>
+            node instanceof HTMLElement &&
+            (node.getAttribute("part") || "").includes("region-handle")
+        );
+
+      if (handleEl && event.button === 0) {
+        const part = handleEl.getAttribute("part") || "";
+        document.body.style.cursor = part.includes("region-handle-left")
+          ? "w-resize"
+          : "e-resize";
+        activeCursorOverride = true;
+      } else {
+        isScrubbingPlayheadRef.current = true;
+        waveformContainerRef.current?.classList.add("is-scrubbing-playhead");
+      }
+
+      document.addEventListener("pointerup", endPointerInteraction);
+      document.addEventListener("pointercancel", endPointerInteraction);
+    };
+
+    try {
+        isUpdatingRef.current = true;
+        lastCallTimeRef.current = Date.now();
+        lastTimecodeRef.current = tcStr;
+        isUserSeekingRef.current = false;
+
+        await SetDavinciPlayhead(tcStr);
+      } catch (err) {
+        console.error("Wails error:", err);
+      } finally {
+        isUpdatingRef.current = false;
+      }
+    };
+
+    const now = Date.now();
+    const elapsed = now - lastCallTimeRef.current;
+
+    if (elapsed >= cooldown) {
+      cancelScheduledDavinciSync();
+      makeUpdate();
+    } else {
+      cancelScheduledDavinciSync();
+      timerRef.current = window.setTimeout(() => {
+        makeUpdate();
+        timerRef.current = null;
+      }, cooldown - elapsed);
+    }
+  }, [cancelScheduledDavinciSync]);
+
   //update the player time if timecode fits
   useEffect(() => {
     if (!wavesurferRef.current || !currTimecode) return;
@@ -233,45 +388,21 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
       currTimecode.frameCount < maxTimecode.frameCount
     ) {
       console.log("curr timecode: ", currTimecode);
-      //const currTime = (currTimelineFrameRefTC.frameCount - activeClip.startFrame) / projectFrameRate;
       const clipTime =
         (currTimecode.frameCount - activeClip.startFrame) / projectFrameRate;
       console.log("we can use the timecode! ", clipTime);
       isUserSeekingRef.current = false;
       lastTimecodeRef.current = currTimecode.toString();
-      currentTimeRef.current = clipTime;
-      setDisplayedTime(clipTime);
+      syncCurrentTime(clipTime);
       wavesurferRef.current?.setTime(clipTime);
     }
-  }, [currTimecode]);
-
-  const currentTimeRef = useRef(0);
-  const [displayedTime, setDisplayedTime] = useState(0);
-  const isUserSeekingRef = useRef(false);
+  }, [currTimecode, syncCurrentTime]);
 
   // Reset current time when activeClip changes
   useEffect(() => {
-    currentTimeRef.current = 0;
-    setDisplayedTime(0);
     isUserSeekingRef.current = false;
-  }, [activeClip]);
-
-  const currTimelineFrameRef = useRef<number | null>(null);
-  const lastRenderedFrameRef = useRef(-1);
-
-  const lastTimecodeRef = useRef<string | null>(null);
-  const lastCallTimeRef = useRef<number>(0);
-  const timerRef = useRef<number | null>(null);
-  const isUpdatingRef = useRef(false);
-  const cooldown = 200; // ms
-
-  // 1) Update the “current frame” ref in real time (always, even during playback)
-  useEffect(() => {
-    if (isLoading || displayedTime == null) return;
-    const frame =
-      secToFrames(displayedTime, projectFrameRate) + activeClip.startFrame;
-    currTimelineFrameRef.current = frame;
-  }, [displayedTime, isLoading, projectFrameRate, activeClip.startFrame]);
+    syncCurrentTime(0);
+  }, [activeClip, syncCurrentTime]);
 
   // Sync DaVinci playhead when leaving focus during playback
   useEffect(() => {
@@ -294,82 +425,15 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
     return () => window.removeEventListener("blur", handleWindowBlur);
   }, [activeClip, projectFrameRate]);
 
-  // 2) Cooldown-style throttle, but only when paused and user-initiated
+  // Cancel any pending DaVinci playhead sync when playback/loading starts or clip changes
   useEffect(() => {
-    if (isPlaying || isLoading || displayedTime == null || !isUserSeekingRef.current) {
-      // If we're playing, loading, don't have a time, or this is NOT user-initiated seeking, clear any pending timer and exit.
-      if (timerRef.current != null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-      return;
+    if (isPlaying || isLoading) {
+      cancelScheduledDavinciSync();
     }
-
-    const makeUpdate = async () => {
-      // *** FIX 1: Check the lock. If an update is already running, do nothing. ***
-      if (isUpdatingRef.current) return;
-      if (!isUserSeekingRef.current) return;
-
-      const f = Math.round(currTimelineFrameRef.current!);
-      const tcStr = Timecode(f, projectFrameRate as FRAMERATE, false).toString();
-
-      // No-op if timecode hasn't actually changed
-      if (tcStr === lastTimecodeRef.current) {
-        isUserSeekingRef.current = false;
-        return;
-      }
-
-      try {
-        // *** FIX 2: Set the lock and update the call time BEFORE the async call. ***
-        isUpdatingRef.current = true;
-        lastCallTimeRef.current = Date.now();
-        lastTimecodeRef.current = tcStr;
-        isUserSeekingRef.current = false;
-
-        await SetDavinciPlayhead(tcStr);
-
-      } catch (err) {
-        console.error("Wails error:", err);
-      } finally {
-        // *** FIX 3: Always release the lock when done. ***
-        isUpdatingRef.current = false;
-      }
-    };
-
-    const now = Date.now();
-    const elapsed = now - lastCallTimeRef.current;
-
-    // If cooldown has passed, fire immediately.
-    if (elapsed >= cooldown) {
-      if (timerRef.current != null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-      makeUpdate();
-    } else {
-      if (timerRef.current != null) {
-        clearTimeout(timerRef.current);
-      }
-      timerRef.current = window.setTimeout(() => {
-        makeUpdate();
-        timerRef.current = null;
-      }, cooldown - elapsed);
-    }
-
-    // Cleanup on unmount or when deps change
     return () => {
-      if (timerRef.current != null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
+      cancelScheduledDavinciSync();
     };
-  }, [
-    displayedTime,
-    projectFrameRate,
-    isLoading,
-    activeClip.startFrame,
-    isPlaying,
-  ]);
+  }, [isPlaying, isLoading, activeClip, cancelScheduledDavinciSync]);
 
   const silenceDataRef = useRef(silenceData);
   useEffect(() => {
@@ -385,15 +449,15 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
     skipRegionsEnabledRef.current = skipRegionsEnabled;
   }, [skipRegionsEnabled]);
 
-  const segmentDurationRef = useRef(duration);
-  useEffect(() => {
-    segmentDurationRef.current = duration;
-  }, [duration]);
+  const chunkedPlayerRef = useRef<ChunkedWebAudioPlayer | null>(null);
 
-  const silenceDataForSkippingRef = useRef(silenceData);
   useEffect(() => {
-    silenceDataForSkippingRef.current = silenceData;
-  }, [silenceData]);
+    chunkedPlayerRef.current?.setSilenceConfig(
+      silenceData,
+      clipOriginalStartSeconds,
+      skipRegionsEnabled
+    );
+  }, [silenceData, clipOriginalStartSeconds, skipRegionsEnabled]);
 
   const currentProjectFrameRate = projectFrameRate || 30;
 
@@ -429,6 +493,10 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
       wavesurferRef.current = null;
       regionsPluginRef.current = null;
     }
+    if (chunkedPlayerRef.current) {
+      chunkedPlayerRef.current.destroy();
+      chunkedPlayerRef.current = null;
+    }
     // Update prevAudioUrlRef for the next render
     prevAudioUrlRef.current = audioUrl;
 
@@ -460,6 +528,13 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
     setIsLoading(true);
     //setCurrentTime(0);
 
+    const initialScale = useUiStore.getState().waveformScale;
+    lastAppliedScaleRef.current = initialScale;
+    const initialScaledPeaks =
+      initialScale === "logarithmic"
+        ? peakData.peaks
+        : peakData.peaks.map((p) => logPeakToVisual(p, initialScale));
+
     const wsRegions = RegionsPlugin.create();
     regionsPluginRef.current = wsRegions;
 
@@ -471,13 +546,21 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
       dragToSeek: true,
       cursorWidth: 2,
       cursorColor: "#e64b3d",
-      peaks: [peakData.peaks],
+      peaks: [initialScaledPeaks],
       duration: peakData.duration,
       normalize: false,
       barAlign: "bottom",
     });
 
     const containerHeight = waveformContainerRef.current?.clientHeight || 128;
+
+    const chunkedPlayer = new ChunkedWebAudioPlayer({ duration: peakData.duration });
+    chunkedPlayer.setSilenceConfig(
+      silenceDataRef.current,
+      clipOriginalStartSecondsRef.current,
+      skipRegionsEnabledRef.current
+    );
+    chunkedPlayerRef.current = chunkedPlayer;
 
     const wsOptions: WaveSurferOptions = {
       container: waveformContainerRef.current,
@@ -492,11 +575,11 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
       barAlign: "bottom",
       interact: true,
       url: cutAudioSegmentUrl || audioUrl,
-      peaks: [peakData.peaks],
+      peaks: [initialScaledPeaks],
       duration: peakData.duration,
       normalize: false,
       plugins: [wsRegions, wsMinimap],
-      backend: "MediaElement",
+      media: chunkedPlayer as unknown as HTMLMediaElement,
       mediaControls: false,
       autoCenter: false,
       autoScroll: false,
@@ -552,6 +635,52 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
         document.addEventListener("mousemove", handleGlobalMouseMove);
         document.addEventListener("mouseup", handleGlobalMouseUp);
       }
+    };
+
+    let activeCursorOverride = false;
+
+    const endPointerInteraction = () => {
+      if (isScrubbingPlayheadRef.current) {
+        isScrubbingPlayheadRef.current = false;
+        waveformContainerRef.current?.classList.remove("is-scrubbing-playhead");
+      }
+      if (activeCursorOverride) {
+        activeCursorOverride = false;
+        if (
+          document.body.style.cursor === "w-resize" ||
+          document.body.style.cursor === "e-resize"
+        ) {
+          document.body.style.cursor = "";
+        }
+      }
+      document.removeEventListener("pointerup", endPointerInteraction);
+      document.removeEventListener("pointercancel", endPointerInteraction);
+    };
+
+    const handleWrapperPointerDown = (event: PointerEvent) => {
+      if (event.button !== 0 && event.button !== 1) return;
+
+      const handleEl = event
+        .composedPath()
+        .find(
+          (node): node is HTMLElement =>
+            node instanceof HTMLElement &&
+            (node.getAttribute("part") || "").includes("region-handle")
+        );
+
+      if (handleEl && event.button === 0) {
+        const part = handleEl.getAttribute("part") || "";
+        document.body.style.cursor = part.includes("region-handle-left")
+          ? "w-resize"
+          : "e-resize";
+        activeCursorOverride = true;
+      } else {
+        isScrubbingPlayheadRef.current = true;
+        waveformContainerRef.current?.classList.add("is-scrubbing-playhead");
+      }
+
+      document.addEventListener("pointerup", endPointerInteraction);
+      document.addEventListener("pointercancel", endPointerInteraction);
     };
 
     try {
@@ -616,6 +745,64 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
         };
       }
 
+      // Override renderProgress to move only the cursor via GPU-composited transform
+      // (waveColor === progressColor, so clipPath & progressWrapper width updates are visual no-ops)
+      if (renderer) {
+        if (renderer.progressWrapper) {
+          renderer.progressWrapper.style.display = "none";
+        }
+        if (renderer.canvasWrapper) {
+          renderer.canvasWrapper.style.clipPath = "none";
+        }
+        if (renderer.cursor) {
+          renderer.cursor.style.left = "0px";
+          renderer.cursor.style.willChange = "transform";
+        }
+
+        let cachedWrapperWidth = renderer.wrapper?.clientWidth || 0;
+        const refreshWrapperWidth = () => {
+          cachedWrapperWidth = renderer.wrapper?.clientWidth || 0;
+        };
+
+        renderer.renderProgress = (progress: number, isPlaying?: boolean) => {
+          if (isNaN(progress)) return;
+          const clamped = Math.max(0, Math.min(1, progress));
+          const previousProgress = renderer.lastProgress;
+          renderer.lastProgress = clamped;
+
+          if (
+            renderer.isScrollable?.value &&
+            renderer.options.autoScroll &&
+            renderer.audioData &&
+            renderer.audioData.duration > 0
+          ) {
+            renderer.scrollIntoView(
+              clamped,
+              renderer.audioData.duration,
+              Boolean(isPlaying),
+              previousProgress
+            );
+          }
+
+          if (cachedWrapperWidth <= 0) {
+            refreshWrapperWidth();
+          }
+          if (renderer.cursor) {
+            const cursorWidth = renderer.options.cursorWidth || 0;
+            const x = clamped * Math.max(0, cachedWrapperWidth - cursorWidth);
+            renderer.cursor.style.transform = `translate3d(${x}px, 0, 0)`;
+          }
+        };
+
+        const syncCursorAfterLayout = () => {
+          refreshWrapperWidth();
+          renderer.renderProgress(renderer.lastProgress ?? 0, ws.isPlaying());
+        };
+        ws.on("redraw", syncCursorAfterLayout);
+        ws.on("redrawcomplete", syncCursorAfterLayout);
+        ws.on("resize", syncCursorAfterLayout);
+      }
+
       // Restore time and scroll if it's a resize of the same clip
       if (!audioUrlChanged) {
         if (currentTimeRef.current > 0) {
@@ -624,8 +811,7 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
         if (scrollPositionRef.current > 0) {
           ws.setScroll(scrollPositionRef.current);
         }
-        setDisplayedTime(currentTimeRef.current);
-        lastRenderedFrameRef.current = getFrameFromTime(currentTimeRef.current, projectFrameRate);
+        syncCurrentTime(currentTimeRef.current);
       }
 
       ws.on("scroll", () => {
@@ -637,15 +823,14 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
 
       ws.on("ready", () => {
         setPlaybackRate(1.0);
+        isLoadingRef.current = false;
         setIsLoading(false);
         if (currTimecode && currTimecode.frameCount < maxTimecode.frameCount && currTimecode.frameCount >= activeClip.startFrame) {
           const clipTime =
             (currTimecode.frameCount - activeClip.startFrame) /
             projectFrameRate;
-          currentTimeRef.current = clipTime;
-          setDisplayedTime(clipTime);
+          syncCurrentTime(clipTime);
           ws.setTime(clipTime);
-          lastRenderedFrameRef.current = getFrameFromTime(clipTime, projectFrameRate)
         } else if (currTimelineFrameRef.current) {
           const currTimelineFrameRefTC = Timecode(
             currTimelineFrameRef.current,
@@ -654,26 +839,17 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
           );
 
           if (currTimelineFrameRefTC.frameCount > maxTimecode.frameCount) {
-            currentTimeRef.current = 0;
-            setDisplayedTime(0);
-            lastRenderedFrameRef.current = 0
+            syncCurrentTime(0);
           } else {
             const clipTime =
               (currTimelineFrameRefTC.frameCount - activeClip.startFrame) /
               projectFrameRate;
             console.log("we can keep current time! ", clipTime);
-            currentTimeRef.current = clipTime;
-            setDisplayedTime(clipTime);
+            syncCurrentTime(clipTime);
             ws.setTime(clipTime);
-            lastRenderedFrameRef.current = getFrameFromTime(clipTime, projectFrameRate)
           }
         } else {
-          //console.log(`max tc: ${maxTimecode.frameCount}, curr tc: ${currTimecode.frameCount}`)
-          // ws.setTime(0);
-          //setTimecode(Timecode(activeClip.startFrame, projectFrameRate as FRAMERATE, false));
-          currentTimeRef.current = 0;
-          setDisplayedTime(0);
-          lastRenderedFrameRef.current = -1;
+          syncCurrentTime(0);
         }
 
         if ('mediaSession' in navigator) {
@@ -698,6 +874,7 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
         }
       });
       ws.on("play", () => {
+        cancelScheduledDavinciSync();
         ws.options.autoScroll = true;
         isPlayingRef.current = true;
         setPlaybackState({ isPlaying: true });
@@ -731,8 +908,7 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
 
           if (isAtEnd && !autoAdvance) {
             // End reached with auto-advance disabled: reset to start of current clip, do not advance
-            currentTimeRef.current = 0;
-            setDisplayedTime(0);
+            syncCurrentTime(0);
             currTimelineFrameRef.current = activeClip.startFrame;
             const tc = Timecode(activeClip.startFrame, projectFrameRate as FRAMERATE, false);
             setTimecode(tc);
@@ -746,8 +922,7 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
             return;
           }
 
-          currentTimeRef.current = pauseTime;
-          setDisplayedTime(pauseTime);
+          syncCurrentTime(pauseTime);
 
           const frame =
             secToFrames(pauseTime, projectFrameRate) + activeClip.startFrame;
@@ -773,9 +948,7 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
         setPlaybackState({ isPlaying: false, currentTime: 0 });
         setIsPlaying(false);
         ws.setTime(0);
-        currentTimeRef.current = 0;
-        setDisplayedTime(0);
-        lastRenderedFrameRef.current = -1;
+        syncCurrentTime(0);
 
         const autoAdvance = useGlobalStore.getState().autoAdvanceClip;
         if (autoAdvance && displayClips && displayClips.length > 0) {
@@ -794,9 +967,8 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
         isUserSeekingRef.current = true;
         userScrolledAwayRef.current = false;
         ws.setTime(newTime); // Ensure wavesurfer time is set
-        currentTimeRef.current = newTime;
-        setDisplayedTime(newTime);
-        lastRenderedFrameRef.current = getFrameFromTime(newTime, projectFrameRate);
+        syncCurrentTime(newTime);
+        scheduleDavinciPlayheadSync(newTime);
       });
 
       ws.on("drag", () => {
@@ -804,48 +976,10 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
       });
 
       ws.on("timeupdate", (time: number) => {
-        setPlaybackState({ currentTime: time });
         currentTimeRef.current = time;
-        const currentFrame = getFrameFromTime(time, projectFrameRate);
-
-        // Only update state and trigger a re-render if the frame has changed
-        if (currentFrame !== lastRenderedFrameRef.current) {
-          lastRenderedFrameRef.current = currentFrame;
-          setDisplayedTime(time);
-        }
-
-        if (
-          ws.isPlaying() &&
-          skipRegionsEnabledRef.current &&
-          silenceDataForSkippingRef.current?.length
-        ) {
-          for (const region of silenceDataForSkippingRef.current) {
-            const epsilon = 0.01;
-            const periodStartInSegment =
-              region.start - clipOriginalStartSecondsRef.current;
-            const periodEndInSegment =
-              region.end - clipOriginalStartSecondsRef.current;
-            if (
-              periodEndInSegment <= periodStartInSegment ||
-              periodEndInSegment <= 0 ||
-              periodStartInSegment >= segmentDurationRef.current
-            ) {
-              continue;
-            }
-
-            if (periodStartInSegment > time) {
-              break;
-            }
-
-            if (
-              time >= periodStartInSegment &&
-              time < periodEndInSegment - epsilon
-            ) {
-              ws.setTime(periodEndInSegment);
-              break;
-            }
-          }
-        }
+        currTimelineFrameRef.current =
+          secToFrames(time, projectFrameRate) + activeClip.startFrame;
+        setPlaybackState({ currentTime: time });
       });
 
       ws.on("error", (err: Error) => {
@@ -860,6 +994,9 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
         originalCursorRef.current = scrollWrapper.style.cursor;
 
         scrollWrapper.addEventListener("mousedown", handleWaveformMouseDown);
+        scrollWrapper.addEventListener("pointerdown", handleWrapperPointerDown, {
+          capture: true,
+        });
 
         scrollWrapper.addEventListener("wheel", (e) => {
           const ws = wavesurferRef.current;
@@ -989,10 +1126,10 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
           lastUserScrollTimeRef.current = Date.now();
           userScrolledAwayRef.current = true;
           const newTime = relativeX * mainDuration;
-          currentTimeRef.current = newTime;
-          setDisplayedTime(newTime);
+          syncCurrentTime(newTime);
           // Update the last rendered frame immediately to prevent a double update
           mainWs.setTime(newTime);
+          scheduleDavinciPlayheadSync(newTime);
           const pixelsPerSecond = mainWs.options.minPxPerSec;
           const timeToCenter = mainWs.getCurrentTime();
           const pixelPositionOfTimeToCenter = timeToCenter * pixelsPerSecond;
@@ -1013,10 +1150,10 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
             userScrolledAwayRef.current = true;
             const newTime = relativeX * mainDuration;
             // console.log(`Minimap Click event: newTime ${newTime.toFixed(3)}`);
-            currentTimeRef.current = newTime;
-            setDisplayedTime(newTime);
+            syncCurrentTime(newTime);
             // Update the last rendered frame immediately to prevent a double update
             mainWs.setTime(newTime);
+            scheduleDavinciPlayheadSync(newTime);
             const pixelsPerSecond = mainWs.options.minPxPerSec;
             const timeToCenter = mainWs.getCurrentTime();
             const pixelPositionOfTimeToCenter = timeToCenter * pixelsPerSecond;
@@ -1033,6 +1170,16 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
     return () => {
       document.removeEventListener("mousemove", handleGlobalMouseMove);
       document.removeEventListener("mouseup", handleGlobalMouseUp);
+      document.removeEventListener("pointerup", endPointerInteraction);
+      document.removeEventListener("pointercancel", endPointerInteraction);
+      isScrubbingPlayheadRef.current = false;
+      waveformContainerRef.current?.classList.remove("is-scrubbing-playhead");
+      if (
+        document.body.style.cursor === "w-resize" ||
+        document.body.style.cursor === "e-resize"
+      ) {
+        document.body.style.cursor = "";
+      }
 
       if (addRegionsTimeoutRef.current) {
         clearTimeout(addRegionsTimeoutRef.current);
@@ -1043,8 +1190,46 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
         wavesurferRef.current = null;
         regionsPluginRef.current = null;
       }
+      lastAppliedScaleRef.current = null;
+      if (chunkedPlayerRef.current) {
+        chunkedPlayerRef.current.destroy();
+        chunkedPlayerRef.current = null;
+      }
     };
   }, [audioUrl, cutAudioSegmentUrl, peakData]);
+
+  useEffect(() => {
+    const ws = wavesurferRef.current;
+    if (!ws || !peakData?.peaks?.length || peakData.duration <= 0) return;
+    if (lastAppliedScaleRef.current === waveformScale) return;
+    lastAppliedScaleRef.current = waveformScale;
+
+    const scaledPeaks =
+      waveformScale === "logarithmic"
+        ? peakData.peaks
+        : peakData.peaks.map((p) => logPeakToVisual(p, waveformScale));
+
+    const prevScroll = ws.getScroll();
+    ws.setOptions({
+      peaks: [scaledPeaks],
+      duration: peakData.duration,
+    });
+    const decoded = ws.getDecodedData();
+    if (decoded) {
+      (ws.getRenderer() as any).render(decoded);
+      if (peakData.duration > 0) {
+        ws.getRenderer().renderProgress(
+          ws.getCurrentTime() / peakData.duration,
+          ws.isPlaying()
+        );
+      }
+    }
+    (ws as any).emit("decode", peakData.duration);
+    if (prevScroll > 0 && ws.getScroll() !== prevScroll) {
+      ws.setScroll(prevScroll);
+    }
+    (ws as any).emit("redraw");
+  }, [waveformScale, peakData]);
 
   const prevDimensionsRef = useRef<{ width: number; height: number } | null>(null);
 
@@ -1146,7 +1331,53 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
             const finalEnd = Math.min(duration, regionEndRelativeToWaveform);
 
             if (finalStart < finalEnd) {
-              try {
+              let activeCursorOverride = false;
+
+    const endPointerInteraction = () => {
+      if (isScrubbingPlayheadRef.current) {
+        isScrubbingPlayheadRef.current = false;
+        waveformContainerRef.current?.classList.remove("is-scrubbing-playhead");
+      }
+      if (activeCursorOverride) {
+        activeCursorOverride = false;
+        if (
+          document.body.style.cursor === "w-resize" ||
+          document.body.style.cursor === "e-resize"
+        ) {
+          document.body.style.cursor = "";
+        }
+      }
+      document.removeEventListener("pointerup", endPointerInteraction);
+      document.removeEventListener("pointercancel", endPointerInteraction);
+    };
+
+    const handleWrapperPointerDown = (event: PointerEvent) => {
+      if (event.button !== 0 && event.button !== 1) return;
+
+      const handleEl = event
+        .composedPath()
+        .find(
+          (node): node is HTMLElement =>
+            node instanceof HTMLElement &&
+            (node.getAttribute("part") || "").includes("region-handle")
+        );
+
+      if (handleEl && event.button === 0) {
+        const part = handleEl.getAttribute("part") || "";
+        document.body.style.cursor = part.includes("region-handle-left")
+          ? "w-resize"
+          : "e-resize";
+        activeCursorOverride = true;
+      } else {
+        isScrubbingPlayheadRef.current = true;
+        waveformContainerRef.current?.classList.add("is-scrubbing-playhead");
+      }
+
+      document.addEventListener("pointerup", endPointerInteraction);
+      document.addEventListener("pointercancel", endPointerInteraction);
+    };
+
+    try {
                 const isModified = Boolean(period.isModified);
                 const baseRegionId = `silence-marker_${index}_${period.start}-${period.end}`;
                 const regionId = isModified
@@ -1211,6 +1442,7 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
                 }
 
                 const setHandlesVisible = (visible: boolean) => {
+                  if (visible && isScrubbingPlayheadRef.current) return;
                   if (!region.element) return;
                   const handles = region.element.querySelectorAll(
                     '[part*="region-handle"]'
@@ -1382,10 +1614,10 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
       }
     }
     isUserSeekingRef.current = true;
-    currentTimeRef.current = targetTime;
-    setDisplayedTime(targetTime);
+    syncCurrentTime(targetTime);
     wavesurferRef.current.setTime(targetTime);
-  }, [silenceData, getSilencePoints]);
+    scheduleDavinciPlayheadSync(targetTime);
+  }, [silenceData, getSilencePoints, syncCurrentTime, scheduleDavinciPlayheadSync]);
 
   const handleJumpToNextSilencePoint = useCallback(() => {
     if (!wavesurferRef.current || !silenceData || silenceData.length === 0) return;
@@ -1403,10 +1635,10 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
       }
     }
     isUserSeekingRef.current = true;
-    currentTimeRef.current = targetTime;
-    setDisplayedTime(targetTime);
+    syncCurrentTime(targetTime);
     wavesurferRef.current.setTime(targetTime);
-  }, [silenceData, getSilencePoints]);
+    scheduleDavinciPlayheadSync(targetTime);
+  }, [silenceData, getSilencePoints, syncCurrentTime, scheduleDavinciPlayheadSync]);
 
   usePlaybackControls({
     wavesurfer: wavesurferRef.current,
@@ -1503,8 +1735,6 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
           id="waveform"
           className="h-full w-full bg-[#212126] border border-b-0 rounded-tr-sm rounded-tl-sm box-border overflow-hidden relative min-w-1 min-h-1"
         >
-          <canvas className="absolute inset-0 z-0" />
-
           <div
             className={`${sliderClassName} p-1 ${!isPlaying && !isThresholdDragging ? "opacity-100" : "opacity-0 pointer-events-none"
               }`}
@@ -1528,7 +1758,7 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
           {isThresholdDragging && (
             <div
               className="absolute w-full h-px rounded-full bg-teal-500 z-20 opacity-100 shadow-[0_0_10px_rgba(61,191,251,0.9)]"
-              style={{ top: `${(Math.abs(threshold) / 60) * 100}%` }}
+              style={{ top: `${(1 - dbToVisual(threshold, waveformScale)) * 100}%` }}
             />
           )}
 
@@ -1561,7 +1791,6 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
             {!isLoading && duration > 0 && <SkipButton />}
             {!isLoading && duration > 0 && (
               <TimecodeDisplay
-                time={displayedTime}
                 duration={duration}
                 frameRate={projectFrameRate}
               />
@@ -1625,14 +1854,14 @@ const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
               left: Math.min(regionContextMenu.x, window.innerWidth - 190),
             }}
             onMouseDown={(e) => e.stopPropagation()}
-            className="bg-popover text-popover-foreground z-50 min-w-[10rem] overflow-hidden rounded-md border p-1 shadow-md animate-in fade-in-0 zoom-in-95"
+            className="bg-popover text-popover-foreground z-50 min-w-[8rem] overflow-hidden rounded-md border p-1 shadow-md animate-in fade-in-0 zoom-in-95"
           >
             <button
               type="button"
               onClick={handleResetModifiedRegion}
-              className="hover:bg-accent hover:text-accent-foreground relative flex w-full cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-hidden select-none"
+              className="hover:bg-accent hover:text-accent-foreground relative flex w-full cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-xs outline-hidden select-none"
             >
-              <RotateCcwIcon className="h-4 w-4 text-violet-400" />
+              <RotateCcwIcon className="h-3 w-3 text-violet-400" />
               <span>Reset Region</span>
             </button>
           </div>,
