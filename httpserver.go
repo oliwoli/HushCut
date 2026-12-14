@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,7 +19,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 //go:embed frontend/src/assets/images/hc-512.png
@@ -74,7 +74,8 @@ type PythonCommandResponse struct {
 	AlertMessage    string `json:"alertMessage,omitempty"`
 	AlertSeverity   string `json:"alertSeverity,omitempty"` // "info", "warning", "error"
 
-	AlertIssued bool `json:"alertIssued,omitempty"`
+	AlertIssued bool   `json:"alertIssued,omitempty"`
+	OtioPath    string `json:"otioPath,omitempty"`
 }
 
 func (a *App) sendRequestToPython(ctx context.Context, method, path string, payload interface{}) ([]byte, error) {
@@ -178,16 +179,48 @@ func (a *App) SendCommandToPython(commandName string, taskID string, params map[
 	}, nil
 }
 
+func isAllowedLocalOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	if u.Path != "" && u.Path != "/" {
+		return false
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "wails" {
+		return true
+	}
+
+	host := strings.ToLower(u.Hostname())
+	switch scheme {
+	case "http":
+		return host == "localhost" || host == "127.0.0.1" || host == "wails.localhost"
+	case "https":
+		return host == "wails.localhost"
+	default:
+		return false
+	}
+}
+
 func (a *App) commonMiddleware(next http.HandlerFunc, endpointRequiresAuth bool) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
 		// 1. Set CORS Headers
-		// 'actualPort' is assumed to be the globally available port of this server
-		// If 'actualPort' is 0 (server not fully initialized), this might not be ideal,
-		// but typically middleware runs after port is known.
-		origin := fmt.Sprintf("http://localhost:%d", actualPort)
-		writer.Header().Set("Access-Control-Allow-Origin", origin)
-		writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")           // Common methods
-		writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Auth-Token") // Common headers + future auth
+		reqOrigin := request.Header.Get("Origin")
+		if reqOrigin != "" && isAllowedLocalOrigin(reqOrigin) {
+			writer.Header().Set("Access-Control-Allow-Origin", reqOrigin)
+			writer.Header().Set("Vary", "Origin")
+		} else {
+			origin := fmt.Sprintf("http://localhost:%d", actualPort)
+			writer.Header().Set("Access-Control-Allow-Origin", origin)
+		}
+		writer.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS")
+		writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Auth-Token, Range, If-None-Match, If-Range")
+		writer.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified")
 
 		// 2. Handle OPTIONS (pre-flight) requests
 		if request.Method == http.MethodOptions {
@@ -359,10 +392,6 @@ func (a *App) LaunchHttpServer() error {
 }
 
 func (a *App) audioFileEndpoint(writer http.ResponseWriter, request *http.Request) {
-	origin := fmt.Sprintf("http://localhost:%d", actualPort)
-	writer.Header().Set("Access-Control-Allow-Origin", origin)
-	writer.Header().Set("Access-Control-Allow-Methods", "GET")
-
 	if request.Method == http.MethodOptions {
 		writer.WriteHeader(http.StatusOK)
 		return
@@ -471,11 +500,49 @@ func (a *App) handleRenderClip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	originalFilePath := filepath.Join(a.tmpPath, cleanFileName)
-	if _, err := os.Stat(originalFilePath); os.IsNotExist(err) {
+	if a.isLinkedAudioFile(cleanFileName) {
+		if err := a.EnsureLinkedAudioMixdown(originalFilePath); err != nil {
+			http.Error(w, fmt.Sprintf("Error ensuring linked audio mixdown: %v", err), http.StatusInternalServerError)
+			return
+		}
+	} else if err := a.WaitForFile(originalFilePath); err != nil {
+		http.Error(w, fmt.Sprintf("Error waiting for file: %v", err), http.StatusInternalServerError)
+		return
+	}
+	fileInfo, err := os.Stat(originalFilePath)
+	if os.IsNotExist(err) {
 		http.NotFound(w, r)
 		return
 	}
-	runtime.LogDebugf(a.ctx, "RenderClip: BUFFERING request for %s, segment %f to %f", originalFilePath, startSeconds, endSeconds)
+	if err != nil {
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	etag := fmt.Sprintf(`"%x-%x-%.6f-%.6f"`, fileInfo.Size(), fileInfo.ModTime().UnixNano(), startSeconds, endSeconds)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("Content-Type", "audio/wav")
+	w.Header().Set("Accept-Ranges", "bytes")
+	serveName := fmt.Sprintf("rendered_clip_%s_%.2f_%.2f.wav", cleanFileName, startSeconds, endSeconds)
+
+	f, openErr := os.Open(originalFilePath)
+	if openErr == nil {
+		sliceReader, sliceErr := newWavSliceReadSeeker(f, fileInfo.Size(), startSeconds, endSeconds)
+		if sliceErr == nil {
+			defer f.Close()
+			http.ServeContent(w, r, serveName, fileInfo.ModTime(), sliceReader)
+			return
+		}
+		f.Close()
+		log.Printf("RenderClip: Falling back to FFmpeg for %s (%v)", originalFilePath, sliceErr)
+	}
+
+	a.renderClipWithFFmpeg(w, r, originalFilePath, serveName, fileInfo.ModTime(), startSeconds, endSeconds)
+}
+
+func (a *App) renderClipWithFFmpeg(w http.ResponseWriter, r *http.Request, originalFilePath, serveName string, modTime time.Time, startSeconds, endSeconds float64) {
+	log.Printf("RenderClip: BUFFERING FFmpeg fallback for %s, segment %f to %f", originalFilePath, startSeconds, endSeconds)
 
 	// --- FFMPEG Command Setup ---
 	cmd := ExecCommand(a.ffmpegBinaryPath,
@@ -543,11 +610,8 @@ func (a *App) handleRenderClip(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// If we get here, the audioData buffer is successfully filled.
-	runtime.LogDebugf(a.ctx, "RenderClip: Successfully buffered %d bytes. Now serving content.", audioData.Len())
+	// runtime.LogDebugf(a.ctx, "RenderClip: Successfully buffered %d bytes. Now serving content.", audioData.Len())
 	audioDataReader := bytes.NewReader(audioData.Bytes())
-
-	serveName := fmt.Sprintf("rendered_clip_%s_%.2f_%.2f.wav", cleanFileName, startSeconds, endSeconds)
-	modTime := time.Now()
 
 	// http.ServeContent is perfect for serving data from an in-memory buffer (via io.ReadSeeker).
 	// It will correctly set Content-Length, Content-Type, and handle range requests.
@@ -598,7 +662,7 @@ func (a *App) msgEndpoint(w http.ResponseWriter, r *http.Request) {
 
 			// Emit an event to the frontend with the progress update.
 			// The frontend will listen for "taskProgressUpdate".
-			runtime.EventsEmit(a.ctx, "taskProgressUpdate", map[string]interface{}{
+			a.emitEvent("taskProgressUpdate", map[string]interface{}{
 				"taskID":   taskID,
 				"message":  updateData.Message,
 				"progress": updateData.Progress,
@@ -608,12 +672,103 @@ func (a *App) msgEndpoint(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintln(w, "Task update received.")
 			return // IMPORTANT: We are done. We do not touch the pendingTasks channel.
 
+		case "otioExported":
+			type otioExportPayload struct {
+				Status   string `json:"status"`
+				OtioPath string `json:"otioPath"`
+				Message  string `json:"message"`
+			}
+			var otioData otioExportPayload
+			if err := json.Unmarshal(msg.Payload, &otioData); err != nil {
+				log.Printf("msgEndpoint: Error unmarshalling otioExported payload: %v", err)
+			}
+			w.WriteHeader(http.StatusOK)
+
+			go func() {
+				defer func() {
+					a.currentProjectMu.Lock()
+					if a.otioReadyChan != nil {
+						select {
+						case <-a.otioReadyChan:
+							// already closed
+						default:
+							close(a.otioReadyChan)
+						}
+					}
+					a.currentProjectMu.Unlock()
+				}()
+
+				if otioData.Status != "success" || otioData.OtioPath == "" {
+					log.Printf("msgEndpoint: otioExported reported status '%s', message: %s", otioData.Status, otioData.Message)
+					return
+				}
+
+				// Wait briefly if currentProject is being unmarshaled
+				var currProj *ProjectDataPayload
+				for attempts := 0; attempts < 20; attempts++ {
+					a.currentProjectMu.RLock()
+					currProj = a.currentProject
+					a.currentProjectMu.RUnlock()
+					if currProj != nil {
+						break
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+
+				if currProj == nil {
+					log.Printf("msgEndpoint: Warning - received otioExported but currentProject is nil")
+					return
+				}
+
+				log.Printf("msgEndpoint: Ingesting OTIO link groups from: %s", otioData.OtioPath)
+				if err := ParseOTIOLinkGroups(otioData.OtioPath, currProj); err != nil {
+					log.Printf("msgEndpoint: Error parsing OTIO link groups: %v", err)
+					return
+				}
+
+				if err := a.MixdownLinkedAudio(*currProj); err != nil {
+					log.Printf("msgEndpoint: Error pre-rendering linked audio mixdowns: %v", err)
+				}
+
+				log.Printf("msgEndpoint: Successfully parsed OTIO link groups. Emitting projectDataUpdated to frontend.")
+				a.emitEvent("projectDataUpdated", currProj)
+			}()
+			return
+
 		case "taskResult":
 			var taskData PythonCommandResponse
 			if err := json.Unmarshal(msg.Payload, &taskData); err != nil {
 				log.Printf("msgEndpoint: Error unmarshalling taskResult: %v", err)
 			}
 			w.WriteHeader(http.StatusOK)
+
+			if taskData.Data != nil {
+				dataBytes, err := json.Marshal(taskData.Data)
+				if err == nil {
+					var pd ProjectDataPayload
+					if err := json.Unmarshal(dataBytes, &pd); err == nil {
+						if taskData.OtioPath != "" {
+							if err := ParseOTIOLinkGroups(taskData.OtioPath, &pd); err != nil {
+								log.Printf("msgEndpoint: Error parsing OTIO link groups from taskResult: %v", err)
+							} else {
+								log.Printf("msgEndpoint: Successfully parsed OTIO link groups directly in taskResult")
+							}
+						}
+						a.UpsertDaVinciSession(&pd, a.otioReadyChan)
+						if taskData.OtioPath != "" && a.otioReadyChan != nil {
+							a.currentProjectMu.Lock()
+							select {
+							case <-a.otioReadyChan:
+							default:
+								close(a.otioReadyChan)
+							}
+							a.currentProjectMu.Unlock()
+						}
+						// Supply the enriched payload to taskData so SyncWithDavinci returns it enriched
+						taskData.Data = &pd
+					}
+				}
+			}
 			a.pendingMu.Lock()
 			respCh, ok := a.pendingTasks[taskID]
 			delete(a.pendingTasks, taskID)
@@ -630,7 +785,7 @@ func (a *App) msgEndpoint(w http.ResponseWriter, r *http.Request) {
 					// However, this implies SyncWithDavinci might have timed out or errored earlier.
 					if taskData.ShouldShowAlert && a.licenseValid {
 						log.Printf("msgEndpoint: SyncWithDavinci listener gone for task %s, but Python requested alert. Emitting globally.", taskID)
-						runtime.EventsEmit(a.ctx, "showAlert", map[string]interface{}{
+						a.emitEvent("showAlert", map[string]interface{}{
 							"title":    taskData.AlertTitle,
 							"message":  taskData.AlertMessage,
 							"severity": taskData.AlertSeverity,
@@ -642,7 +797,7 @@ func (a *App) msgEndpoint(w http.ResponseWriter, r *http.Request) {
 				// Similar to above, if no pending task, but Python wanted an alert for this orphaned task_id.
 				if taskData.ShouldShowAlert && a.licenseValid {
 					log.Printf("msgEndpoint: No pending task for %s, but Python requested alert. Emitting globally.", taskID)
-					runtime.EventsEmit(a.ctx, "showAlert", map[string]interface{}{
+					a.emitEvent("showAlert", map[string]interface{}{
 						"title":    taskData.AlertTitle,
 						"message":  taskData.AlertMessage,
 						"severity": taskData.AlertSeverity,
@@ -682,6 +837,10 @@ func (a *App) SyncWithDavinci() (*PythonCommandResponse, error) { // Use your ac
 	a.pendingTasks[taskID] = respCh
 	a.pendingMu.Unlock()
 
+	a.currentProjectMu.Lock()
+	a.otioReadyChan = make(chan struct{})
+	a.currentProjectMu.Unlock()
+
 	// Cleanup deferred to ensure it runs
 	defer func() {
 		a.pendingMu.Lock()
@@ -710,7 +869,7 @@ func (a *App) SyncWithDavinci() (*PythonCommandResponse, error) { // Use your ac
 		log.Printf("Go: Python requested an alert. Title: '%s', Message: '%s', Severity: '%s'",
 			finalResponse.AlertTitle, finalResponse.AlertMessage, finalResponse.AlertSeverity)
 
-		runtime.EventsEmit(a.ctx, "showAlert", map[string]interface{}{
+		a.emitEvent("showAlert", map[string]interface{}{
 			"title":    finalResponse.AlertTitle,
 			"message":  finalResponse.AlertMessage,
 			"severity": finalResponse.AlertSeverity,
@@ -734,6 +893,25 @@ func (a *App) SyncWithDavinci() (*PythonCommandResponse, error) { // Use your ac
 
 	// Python reported success, and no alert was needed (or it was handled)
 	log.Printf("Go: Python task %s reported success. Message: %s", taskID, finalResponse.Message)
+
+	// Ensure OTIO link groups ingestion has completed before returning sync result
+	a.currentProjectMu.RLock()
+	otioChan := a.otioReadyChan
+	a.currentProjectMu.RUnlock()
+	if otioChan != nil {
+		select {
+		case <-otioChan:
+		case <-time.After(1 * time.Second):
+			log.Printf("SyncWithDavinci: Timed out waiting for OTIO export, returning current state")
+		}
+	}
+
+	a.currentProjectMu.RLock()
+	if a.currentProject != nil {
+		finalResponse.Data = a.currentProject
+	}
+	a.currentProjectMu.RUnlock()
+
 	return &finalResponse, nil // finalResponse.AlertIssued will be false if no alert was processed
 }
 
@@ -751,7 +929,14 @@ func (a *App) MakeFinalTimeline(projectData *ProjectDataPayload, makeNewTimeline
 		a.isApplyingEdits = false
 	}()
 
-	runtime.EventsEmit(a.ctx, "showFinalTimelineProgress")
+	startTime := time.Now()
+	finished := false
+	a.emitEvent("showFinalTimelineProgress")
+	defer func() {
+		if !finished {
+			a.emitEvent("hideFinalTimelineProgress")
+		}
+	}()
 
 	// Adopt the async task pattern
 	taskID := uuid.NewString()
@@ -760,6 +945,24 @@ func (a *App) MakeFinalTimeline(projectData *ProjectDataPayload, makeNewTimeline
 	a.pendingMu.Lock()
 	a.pendingTasks[taskID] = respCh
 	a.pendingMu.Unlock()
+
+	defer func() {
+		a.pendingMu.Lock()
+		delete(a.pendingTasks, taskID)
+		a.pendingMu.Unlock()
+	}()
+
+	// Ensure OTIO link groups ingestion has completed before finalizing timeline
+	a.currentProjectMu.RLock()
+	otioChan := a.otioReadyChan
+	a.currentProjectMu.RUnlock()
+	if otioChan != nil {
+		select {
+		case <-otioChan:
+		case <-time.After(5 * time.Second):
+			log.Printf("MakeFinalTimeline: Timed out waiting for OTIO export, proceeding with existing data")
+		}
+	}
 
 	log.Printf("Go: Starting task 'makeFinalTimeline' with ID: %s", taskID)
 
@@ -786,7 +989,7 @@ func (a *App) MakeFinalTimeline(projectData *ProjectDataPayload, makeNewTimeline
 
 	// Process the final response (handle alerts, errors, etc.)
 	if finalResponse.ShouldShowAlert {
-		runtime.EventsEmit(a.ctx, "showAlert", map[string]interface{}{
+		a.emitEvent("showAlert", map[string]interface{}{
 			"title": finalResponse.AlertTitle, "message": finalResponse.AlertMessage, "severity": finalResponse.AlertSeverity,
 		})
 		finalResponse.AlertIssued = true
@@ -806,8 +1009,12 @@ func (a *App) MakeFinalTimeline(projectData *ProjectDataPayload, makeNewTimeline
 		log.Printf("Final response status is not success. TaskID: %s", taskID)
 		return &finalResponse, nil
 	}
-	runtime.EventsEmit(a.ctx, "finished")
-	log.Print("finished making final timeline.")
+	elapsed := time.Since(startTime).Seconds()
+	finished = true
+	a.emitEvent("finished", map[string]interface{}{
+		"elapsed": elapsed,
+	})
+	log.Printf("finished making final timeline in %.2f seconds.", elapsed)
 	return &finalResponse, nil
 }
 

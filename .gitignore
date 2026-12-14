@@ -1,20 +1,26 @@
-build/*
-!build/windows
-!build/scripts
+bin/
+.task/
+build/bin/
+!build/darwin/icons.icns
+build/darwin/*.png
+build/darwin/*.plist
 build/windows/installer/tmp
 node_modules
 frontend/dist
 frontend/wailsjs
+frontend/bindings/
 
 lua-helper/lua-helper
 lua-helper/lua-helper.exe
 
 __pycache__
 venv
+.venv
 typings
 
 temp
 python-backend/build
+python-backend/dist/
 dist
 python-backend/wav_files
 
@@ -26,5 +32,3 @@ secrets/*
 !secrets/public_key.pem
 *.dmg
 .DS_Store
-
-python_backend.spec

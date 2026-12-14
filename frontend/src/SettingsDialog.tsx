@@ -13,9 +13,10 @@ import { GetSettings, SaveSettings, SelectDirectory } from "@wails/go/main/App";
 import { Switch } from "./components/ui/switch";
 import { Separator } from "@radix-ui/react-context-menu";
 import SliderZag from "./components/ui/sliderZag";
-import { clamp, cn } from "./lib/utils";
+import { clamp, cn, type WaveformScale } from "./lib/utils";
 import { toast } from "sonner";
-import { useUiStore } from "./stores/uiStore";
+import { useUiStore, type KnobDragDirection } from "./stores/uiStore";
+import { useGlobalStore } from "./stores/clipStore";
 import { SquareMinusIcon, SquarePlusIcon } from "lucide-react";
 
 // This component is now "controlled" by its parent via these props.
@@ -30,9 +31,14 @@ export const SettingsDialog = ({ open, onOpenChange }: SettingsDialogProps) => {
     const [davinciFolderPath, setDavinciFolderPath] = useState("");
     const [cleanupThreshold, setCleanupThreshold] = useState(14);
     const [enableCleanup, setEnableCleanup] = useState(true);
+    const [autoAdvanceClip, setAutoAdvanceClip] = useState(false);
+    const [knobDragDirection, setKnobDragDirection] = useState<KnobDragDirection>('horizontal');
 
     const currUiScale = useUiStore((s) => s.uiScale);
     const setUiScale = useUiStore((s) => s.setUiScale);
+    const setGlobalKnobDragDirection = useUiStore((s) => s.setKnobDragDirection);
+    const setGlobalWaveformScale = useUiStore((s) => s.setWaveformScale);
+    const setGlobalAutoAdvance = useGlobalStore((s) => s.setAutoAdvanceClip);
 
     useEffect(() => {
         if (open) {
@@ -40,7 +46,15 @@ export const SettingsDialog = ({ open, onOpenChange }: SettingsDialogProps) => {
                 setDavinciFolderPath(settings.davinciFolderPath);
                 setCleanupThreshold(settings.cleanupThresholdDays !== undefined ? settings.cleanupThresholdDays : 30);
                 setEnableCleanup(settings.enableCleanup !== undefined ? settings.enableCleanup : true);
-                setUiScale(settings.uiScale !== undefined ? settings.uiScale : 1.0)
+                setUiScale(settings.uiScale !== undefined ? settings.uiScale : 1.0);
+                const advance = settings.autoAdvanceClip !== undefined ? Boolean(settings.autoAdvanceClip) : false;
+                setAutoAdvanceClip(advance);
+                setGlobalAutoAdvance(advance);
+                const dir: KnobDragDirection = settings.knobDragDirection === 'vertical' ? 'vertical' : 'horizontal';
+                setKnobDragDirection(dir);
+                setGlobalKnobDragDirection(dir);
+                const scale: WaveformScale = settings.waveformScale === 'linear' ? 'linear' : 'logarithmic';
+                setGlobalWaveformScale(scale);
             });
             setInternalOpen(true);
             setDialogOpacity(1);
@@ -52,14 +66,21 @@ export const SettingsDialog = ({ open, onOpenChange }: SettingsDialogProps) => {
 
             return () => clearTimeout(fadeOutTimer);
         }
-    }, [open]);
+    }, [open, setGlobalAutoAdvance, setGlobalKnobDragDirection, setGlobalWaveformScale, setUiScale]);
 
 
     useEffect(() => {
         GetSettings().then((settings: any) => {
-            setUiScale(settings.uiScale !== undefined ? settings.uiScale : 1.0)
+            setUiScale(settings.uiScale !== undefined ? settings.uiScale : 1.0);
+            if (settings.autoAdvanceClip !== undefined) {
+                setGlobalAutoAdvance(Boolean(settings.autoAdvanceClip));
+            }
+            const dir: KnobDragDirection = settings.knobDragDirection === 'vertical' ? 'vertical' : 'horizontal';
+            setGlobalKnobDragDirection(dir);
+            const scale: WaveformScale = settings.waveformScale === 'linear' ? 'linear' : 'logarithmic';
+            setGlobalWaveformScale(scale);
         });
-    }, []);
+    }, [setGlobalAutoAdvance, setGlobalKnobDragDirection, setGlobalWaveformScale, setUiScale]);
 
     const handleSelectFolder = async () => {
         const path = await SelectDirectory();
@@ -69,7 +90,17 @@ export const SettingsDialog = ({ open, onOpenChange }: SettingsDialogProps) => {
     };
 
     const handleSave = () => {
-        SaveSettings({ davinciFolderPath, cleanupThresholdDays: cleanupThreshold, enableCleanup, uiScale: currUiScale }).then(() => {
+        SaveSettings({
+            davinciFolderPath,
+            cleanupThresholdDays: cleanupThreshold,
+            enableCleanup,
+            uiScale: currUiScale,
+            autoAdvanceClip,
+            knobDragDirection,
+            waveformScale: useUiStore.getState().waveformScale,
+        }).then(() => {
+            setGlobalAutoAdvance(autoAdvanceClip);
+            setGlobalKnobDragDirection(knobDragDirection);
             onOpenChange(false);
         });
         toast.success("Your settings have been saved.")
@@ -146,6 +177,50 @@ export const SettingsDialog = ({ open, onOpenChange }: SettingsDialogProps) => {
                                 {currUiScale}
                                 <SquarePlusIcon className="w-5" onClick={zoomIn} />
                             </div>
+                        </div>
+
+                        <Separator className="h-px w-full bg-gray-700 my-2" />
+
+                        {/* KNOB DRAG DIRECTION */}
+                        <div className="flex flex-col gap-1.5">
+                            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                                <Label className="text-right text-muted-foreground w-24 shrink-0">
+                                    Knob Drag
+                                </Label>
+                                <div className="inline-flex rounded-md border border-zinc-700 bg-zinc-900/70 p-0.5">
+                                    {(['horizontal', 'vertical'] as const).map((dir) => (
+                                        <button
+                                            key={dir}
+                                            type="button"
+                                            onClick={() => setKnobDragDirection(dir)}
+                                            className={cn(
+                                                "px-3 py-1 text-xs rounded-sm capitalize transition-colors cursor-pointer",
+                                                knobDragDirection === dir
+                                                    ? "bg-teal-700 text-white font-medium"
+                                                    : "text-zinc-400 hover:text-zinc-200"
+                                            )}
+                                        >
+                                            {dir}
+                                        </button>
+                                    ))}
+                                </div>
+                            </div>
+                            <p className="text-zinc-400 text-xs">
+                                Drag knobs left/right (like DaVinci Resolve) or up/down (DAW style). Hold Shift for fine precision.
+                            </p>
+                        </div>
+
+                        <Separator className="h-px w-full bg-gray-700 my-2" />
+
+                        {/* AUTO-ADVANCE CLIPS */}
+                        <div className="flex flex-col gap-1.5">
+                            <Label className="flex items-center gap-2 cursor-pointer font-normal text-sm text-gray-200">
+                                <Switch checked={autoAdvanceClip} onCheckedChange={setAutoAdvanceClip} />
+                                Auto-advance to next clip
+                            </Label>
+                            <p className="text-zinc-400 text-xs">
+                                When playback reaches the end of a clip, automatically advance to the next clip.
+                            </p>
                         </div>
 
                         <Separator className="h-px w-full bg-gray-700 my-2" />

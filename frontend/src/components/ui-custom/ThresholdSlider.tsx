@@ -1,12 +1,14 @@
-import { cn } from "@/lib/utils";
-import { useEffect, useState } from "react";
+import { clamp, cn, dbToVisual, snapAndClamp, visualToDb } from "@/lib/utils";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useGlobalStore } from "@/stores/clipStore";
-import * as slider from "@zag-js/slider";
-import { useMachine, normalizeProps } from "@zag-js/react";
+import { useUiStore } from "@/stores/uiStore";
 
 import faderImg from "../../assets/images/ex09.png"
 
 const defaultMarks = [0, -5, -10, -20, -30, -40, -50, -60];
+const linearTicks = [0, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -12, -14, -15, -16, -18, -20, -25, -30, -40, -60];
+const linearLabeled = new Set([0, -3, -6, -10, -15, -20, -60]);
+const linearMajor = new Set([0, -3, -6, -10, -20, -60]);
 
 export interface SliderProps {
   marks?: number[];
@@ -26,114 +28,204 @@ export function ThresholdSlider({
   onDoubleClick = () => { },
 }: SliderProps) {
   const [currentDbValue, setCurrentDbValue] = useState(defaultDb);
+  const waveformScale = useUiStore((s) => s.waveformScale);
 
   useEffect(() => {
     setCurrentDbValue(defaultDb);
   }, [defaultDb]);
 
-  const handleChange = (values: number[]) => {
-    const newDb = values[0];
-    setCurrentDbValue(newDb);
-    onGainChange(newDb);
-  };
-
   const actualMinDb = Math.min(minDb, maxDb);
   const actualMaxDb = Math.max(minDb, maxDb);
-  const rangeDb = actualMaxDb - actualMinDb;
 
   const setIsThresholdDragging = useGlobalStore((s) => s.setIsThresholdDragging);
 
-  const service = useMachine(slider.machine, {
-    id: "threshold-slider",
-    value: [currentDbValue],
-    defaultValue: [defaultDb],
-    thumbAlignment: "center",
-    min: actualMinDb,
-    max: actualMaxDb,
-    step: rangeDb > 0 ? rangeDb / 500 : 0.1,
-    orientation: "vertical",
-    onValueChange: (details: { value: number[] }) => {
+  const trackRef = useRef<HTMLDivElement>(null);
+  const thumbRef = useRef<HTMLDivElement>(null);
+  const dragStateRef = useRef<{
+    pointerId: number;
+    lastY: number;
+    trackHeight: number;
+    accumulatedVisual: number;
+    lastEmitted: number;
+  } | null>(null);
+
+  const handlePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0 || !trackRef.current) return;
+      e.preventDefault();
+      e.currentTarget.setPointerCapture(e.pointerId);
+
+      const rect = trackRef.current.getBoundingClientRect();
+      const trackHeight = Math.max(1, rect.height);
+      const clickedThumb = thumbRef.current?.contains(e.target as Node) ?? false;
+
+      let startVisual = dbToVisual(currentDbValue, waveformScale, actualMinDb, actualMaxDb);
+      let startValue = currentDbValue;
+      if (!clickedThumb) {
+        startVisual = clamp((rect.bottom - e.clientY) / trackHeight, 0, 1);
+        const step = e.shiftKey ? 0.01 : 0.1;
+        startValue = snapAndClamp(
+          visualToDb(startVisual, waveformScale, actualMinDb, actualMaxDb),
+          actualMinDb,
+          actualMaxDb,
+          step
+        );
+        setCurrentDbValue(startValue);
+        onGainChange(startValue);
+      }
+
       setIsThresholdDragging(true);
-      handleChange(details.value);
+      dragStateRef.current = {
+        pointerId: e.pointerId,
+        lastY: e.clientY,
+        trackHeight,
+        accumulatedVisual: startVisual,
+        lastEmitted: startValue,
+      };
     },
-    onValueChangeEnd: () => {
+    [actualMaxDb, actualMinDb, currentDbValue, onGainChange, setIsThresholdDragging, waveformScale]
+  );
+
+  const handlePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const state = dragStateRef.current;
+      if (!state || e.pointerId !== state.pointerId) return;
+
+      const dy = state.lastY - e.clientY;
+      state.lastY = e.clientY;
+      if (dy === 0) return;
+
+      const multiplier = e.shiftKey ? 0.1 : 1;
+      state.accumulatedVisual = clamp(
+        state.accumulatedVisual + (dy / state.trackHeight) * multiplier,
+        0,
+        1
+      );
+
+      const activeStep = e.shiftKey ? 0.01 : 0.1;
+      const rawDb = visualToDb(state.accumulatedVisual, waveformScale, actualMinDb, actualMaxDb);
+      const snapped = snapAndClamp(rawDb, actualMinDb, actualMaxDb, activeStep);
+      if (snapped !== state.lastEmitted) {
+        state.lastEmitted = snapped;
+        setCurrentDbValue(snapped);
+        onGainChange(snapped);
+      }
+    },
+    [actualMaxDb, actualMinDb, onGainChange, waveformScale]
+  );
+
+  const finishPointerDrag = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const state = dragStateRef.current;
+      if (!state || e.pointerId !== state.pointerId) return;
+      dragStateRef.current = null;
+
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
       setIsThresholdDragging(false);
     },
-  });
-  const api = slider.connect(service, normalizeProps);
+    [setIsThresholdDragging]
+  );
+
+  const thumbPct = dbToVisual(currentDbValue, waveformScale, actualMinDb, actualMaxDb) * 100;
+
+  const tickItems = useMemo(() => {
+    if (waveformScale === "linear") {
+      return linearTicks
+        .filter((dB) => dB >= actualMinDb && dB <= actualMaxDb)
+        .map((dB) => {
+          const isLabeled = linearLabeled.has(dB);
+          const isMajor = linearMajor.has(dB);
+          const isMedium = dB === -15 || dB === -30 || dB === -40;
+          const isSmall = !isMajor && !isMedium;
+          return {
+            dB,
+            pct: dbToVisual(dB, "linear", actualMinDb, actualMaxDb) * 100,
+            isLabeled,
+            isMajor,
+            isMedium,
+            isSmall,
+            hideOnCompact: dB === -15,
+          };
+        });
+    }
+
+    const count = Math.max(0, Math.floor(actualMaxDb - actualMinDb) + 1);
+    return Array.from({ length: count }, (_, i) => {
+      const dB = actualMinDb + i;
+      const absVal = Math.abs(dB);
+      const isLabeled = marks.includes(dB);
+      const isMajor = absVal % 10 === 0;
+      const isMedium = absVal % 5 === 0 && !isMajor;
+      const isSmall = !isMajor && !isMedium;
+      return {
+        dB,
+        pct: dbToVisual(dB, "logarithmic", actualMinDb, actualMaxDb) * 100,
+        isLabeled,
+        isMajor,
+        isMedium,
+        isSmall,
+        hideOnCompact: dB === -5,
+      };
+    });
+  }, [actualMaxDb, actualMinDb, marks, waveformScale]);
 
   return (
     <div className="flex items-center h-[calc(100%-5.688rem)] select-none pb-[0.313rem] pt-0 px-5">
       <div
-        {...api.getRootProps()}
+        ref={trackRef}
+        role="slider"
+        tabIndex={-1}
+        aria-orientation="vertical"
+        aria-label="Silence Threshold"
+        aria-valuemin={actualMinDb}
+        aria-valuemax={actualMaxDb}
+        aria-valuenow={currentDbValue}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={finishPointerDrag}
+        onPointerCancel={finishPointerDrag}
         onDoubleClick={onDoubleClick}
-        className="relative flex touch-none select-none data-[orientation=vertical]:h-full data-[orientation=vertical]:w-6 z-10"
+        className="relative flex touch-none select-none h-full w-6 z-10 cursor-default outline-none focus:outline-none focus-visible:outline-none"
       >
-        {/* Slider Control */}
-        <div {...api.getControlProps()} className="relative h-full w-full">
-          {/* Track */}
+        <div className="relative h-full w-full">
+          {/* Thumb */}
           <div
-            {...api.getTrackProps()}
-            className="absolute top-0 bottom-0 hidden left-1/2 w-1 rounded-full transform -translate-x-1/2"
+            ref={thumbRef}
+            style={{
+              bottom: `${thumbPct}%`,
+              transform: "translateY(50%)",
+            }}
+            className={cn(
+              "absolute left-0 h-12 w-12 flex items-center justify-items-center",
+              "outline-none focus:outline-none focus-visible:outline-none",
+              "disabled:pointer-events-none disabled:opacity-50"
+            )}
           >
-            {/* Range Fill */}
             <div
-              {...api.getRangeProps()}
-              className="h-full bg-transparent rounded-full"
+              className="w-full h-full bg-contain bg-center bg-no-repeat relative left-[-0.988rem] outline-none focus:outline-none"
+              style={{
+                backgroundImage: `url(${faderImg})`,
+              }}
             />
           </div>
-
-          {/* Thumb */}
-          {api.value.map((_, index) => (
-            <div
-              key={index}
-              {...api.getThumbProps({ index })}
-              tabIndex={-1}
-              className={cn(
-                "h-12 w-12 flex items-center justify-items-center",
-                "focus-visible:outline-none",
-                "disabled:pointer-events-none disabled:opacity-50"
-              )}
-            >
-              <div
-                className="w-full h-full bg-contain bg-center bg-no-repeat relative left-[-0.988rem]"
-                style={{
-                  backgroundImage: `url(${faderImg})`,
-                }}
-                tabIndex={-1}
-              />
-              <input {...api.getHiddenInputProps({ index })} tabIndex={-1} />
-            </div>
-          ))}
         </div>
       </div>
 
       <div className="relative h-[calc(100%+0.313rem)] bottom-0 bg-neutral-950/80 outline-1 outline-zinc-800/80 w-1 z-0 right-4.5 rounded-xs"></div>
 
-      <div className="relative h-full ml-0 top-0 mt-[3.2525%] right-3 font-mono px-1">
-        {Array.from({ length: actualMaxDb - actualMinDb + 1 }, (_, i) => {
-          const dB = actualMinDb + i;
-          const pct =
-            rangeDb > 0
-              ? ((dB - actualMinDb) / rangeDb) * 100
-              : dB === actualMinDb
-                ? 0
-                : 100;
-
+      <div
+        className="relative h-full w-2 ml-0 top-0 mt-[3.2525%] right-3 font-mono"
+        style={{ containerType: "size" }}
+      >
+        {tickItems.map(({ dB, pct, isLabeled, isMajor, isMedium, isSmall, hideOnCompact }) => {
           const absVal = Math.abs(dB);
-          const isLabeled = marks.includes(dB);
-
-          // Refined logic for tick types
-          const isMajor = absVal % 10 === 0;
-          const isMedium = absVal % 5 === 0 && !isMajor;
-          const isSmall = !isMajor && !isMedium;
-
           const tickWidth = isMajor
             ? "w-[0.75rem]"
             : isMedium || isLabeled
               ? "w-[0.5rem]"
               : "w-[0.25rem]";
-          const tickOpacity = isLabeled ? "opacity-80" : "opacity-80";
 
           return (
             <div
@@ -141,14 +233,13 @@ export function ThresholdSlider({
               className={cn(
                 "absolute left-0 -translate-y-1/2",
                 {
-                  "[@media(max-height:750px)]:hidden [@container(max-height:100px)]:hidden":
-                    isSmall,
+                  "[@container(max-height:175px)]:hidden": isSmall,
                 }
               )}
               style={{ bottom: `${pct}%` }}
             >
               <div
-                className={`h-px bg-zinc-400 ${tickWidth} ${tickOpacity}`}
+                className={cn("h-px bg-zinc-400/65", tickWidth)}
               />
 
               {isLabeled && (
@@ -156,19 +247,17 @@ export function ThresholdSlider({
                   className={cn(
                     "absolute left-[0.938rem] top-1/2 -translate-y-1/2 text-xs text-zinc-400/90 select-none",
                     {
-                      "[@media(max-height:57.5rem)]:hidden [@container(max-height:31.75rem)]:hidden":
-                        dB === -5,
+                      "[@container(max-height:260px)]:hidden": hideOnCompact,
                     },
                     {
-                      "[@media(max-height:46.875rem)]:hidden [@container(max-height:6.25rem)]:hidden":
-                        !isMajor,
+                      "[@container(max-height:200px)]:hidden": !isMajor,
                     }
                   )}
                 >
                   <span
                     className={cn(
                       isMajor ? "font-normal" : "font-extralight text-zinc-400/80",
-                      "[@media(max-height:750px)]:text-[0.688rem]"
+                      "[@container(max-height:220px)]:text-[0.688rem]"
                     )}
                   >
                     {absVal}

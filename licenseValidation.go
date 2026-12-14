@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -17,18 +18,18 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/denisbrodbeck/machineid"
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 func (a *App) signalLicenseOk() {
 	log.Println("Signaling that license is now valid.")
 	a.licenseValid = true
 	a.licenseOkChan <- true
-	runtime.EventsEmit(a.ctx, "license:valid", nil)
+	a.emitEvent("license:valid", nil)
 }
 
 func (a *App) waitForValidLicense() error {
@@ -124,7 +125,7 @@ func (a *App) loadAndVerifyLocalLicense() (*SignedLicenseData, error) {
 			}
 		}
 		if licenseKey != "" {
-			runtime.EventsEmit(a.ctx, "licenseKeyMismatch", licenseKey)
+			a.emitEvent("licenseKeyMismatch", licenseKey)
 		}
 		return nil, fmt.Errorf("machine ID does not match %w", err)
 	}
@@ -227,7 +228,19 @@ func (a *App) VerifyLicense(licenseKey string) (map[string]interface{}, error) {
 		return nil, fmt.Errorf("internal error creating request: %w", err)
 	}
 
-	resp, err := http.Post(verifyURL, "application/json", bytes.NewBuffer(reqBody))
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, verifyURL, bytes.NewBuffer(reqBody))
+	if err != nil {
+		return nil, fmt.Errorf("internal error creating request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("cannot connect to verification server; please check your internet connection and try again")
 	}
@@ -282,9 +295,7 @@ func (a *App) getMachineID() (string, error) {
 	}
 
 	// fallback
-	env := runtime.Environment(a.ctx)
-
-	switch env.Platform {
+	switch runtime.GOOS {
 	case "windows":
 		return getWindowsUUID()
 	case "darwin":
@@ -292,7 +303,7 @@ func (a *App) getMachineID() (string, error) {
 	case "linux":
 		return getLinuxMachineID()
 	default:
-		return "", fmt.Errorf("unsupported platform: %s", env.Platform)
+		return "", fmt.Errorf("unsupported platform: %s", runtime.GOOS)
 	}
 }
 
